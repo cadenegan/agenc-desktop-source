@@ -11,7 +11,7 @@ vi.mock("electron", () => ({ Notification: { isSupported: () => false } }));
 
 import type { ApprovalView, JobView } from "../../vendor/agenc-wallet/types.js";
 import type { MarketCallResult, MarketOfferAsk } from "../../shared/market.js";
-import { approvalNotice, createMarketNotifier, jobNotice, offerAskNotice, plainWait } from "./marketNotices.js";
+import { approvalNotice, createMarketNotifier, marketNoticeTarget, jobNotice, offerAskNotice, plainWait } from "./marketNotices.js";
 import { readMarketBackupInfo } from "./marketHost.js";
 
 const NOW = 1_800_000_000_000;
@@ -351,6 +351,78 @@ describe("reading a backup's header", () => {
   });
 });
 
+it("keeps one inbox refresh behind a slow read and announces the new decision once", async () => {
+  let start!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  let finish!: () => void;
+  const blocked = new Promise<void>(resolve => { finish = resolve; });
+  const show = vi.fn();
+  const call = vi.fn();
+  const readInbox = vi.fn(async () => [{
+    id: "action", jobId: "job_2", agentId: "agent", role: "buying" as const,
+    event: "review" as const, title: "Delivery", dueAt: null, stage: "new" as const,
+  }]).mockImplementationOnce(async () => { start(); await blocked; return []; });
+  const notify = createMarketNotifier({ port: { show }, call, readInbox, openMarket: vi.fn(), appFocused: () => false });
+  void notify.catchUp();
+  await started;
+  for (let i = 0; i < 50; i++) {
+    notify({ type: "overview" });
+    notify({ type: "job", jobId: "job_" + i });
+  }
+  const caughtUp = notify.catchUp();
+  expect(readInbox).toHaveBeenCalledTimes(1);
+  finish();
+  await caughtUp;
+  expect(readInbox).toHaveBeenCalledTimes(2);
+  expect(call).not.toHaveBeenCalled();
+  expect(show).toHaveBeenCalledTimes(1);
+  await notify.catchUp();
+  expect(readInbox).toHaveBeenCalledTimes(3);
+  expect(show).toHaveBeenCalledTimes(1);
+  notify.dispose();
+});
+
+it("collapses queued publication and seller checks without losing distinct approvals", async () => {
+  const call = vi.fn(async (): Promise<MarketCallResult> => ({ ok: false, error: { code: "NOT_FOUND", message: "gone" } }));
+  const readInbox = vi.fn(async () => []);
+  const notify = createMarketNotifier({
+    port: { show: vi.fn() }, call, readInbox, openMarket: vi.fn(), appFocused: () => false, awaitingPublication: () => true,
+  });
+  for (let i = 0; i < 20; i++) {
+    notify({ type: "overview" });
+    notify({ type: "job", jobId: "earn_1" });
+    notify({ type: "approval", approvalId: "ap_" + (i % 2) });
+  }
+  await notify.catchUp();
+  expect(call.mock.calls).toEqual([
+    ["overview", {}], ["jobs.list", { role: "working", limit: 50, before: undefined }],
+    ["approvals.get", { approvalId: "ap_0" }], ["approvals.get", { approvalId: "ap_1" }],
+  ]);
+  expect(readInbox).toHaveBeenCalledTimes(1);
+  notify.dispose();
+});
+
+it("retries a failed inbox once and cancels pending reads on disposal", async () => {
+  vi.useFakeTimers();
+  try {
+    const readInbox = vi.fn(async () => []).mockRejectedValueOnce(new Error("offline"));
+    const notify = createMarketNotifier({
+      port: { show: vi.fn() }, call: vi.fn(), readInbox, openMarket: vi.fn(), appFocused: () => false,
+    });
+    await notify.catchUp();
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(readInbox).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readInbox).toHaveBeenCalledTimes(2);
+    notify({ type: "overview" });
+    const queued = notify.catchUp();
+    notify.dispose();
+    await queued;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readInbox).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
 it("catches up once per live deadline, schedules the next stage and opens its exact job", async () => {
   vi.useFakeTimers();
   try {
@@ -450,6 +522,60 @@ describe("buyer delivery reminders", () => {
     expect(show).not.toHaveBeenCalled();
     await run(true, NOW + 12 * hour);
     await run(true, NOW + 12 * hour);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show.mock.calls[0]?.[0]).toContain("Final hour");
+  });
+
+  it("sends one notice on first sight, even after an empty snapshot and restart", async () => {
+    const { deps, show } = fixture();
+    const historyFile = join(mkdtempSync(join(tmpdir(), "review-")), "seen.json");
+    const run = async (visible: boolean, hours: number) => {
+      const notify = createMarketNotifier({ ...deps, historyFile, now: () => NOW + hours * hour,
+        readInbox: async () => visible ? (await deps.readInbox()).map(row => ({ ...row, stage: "new" as const })) : [] });
+      await notify.catchUp();
+      notify.dispose();
+    };
+    await run(true, 2);
+    await run(false, 3);
+    await run(true, 4);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show.mock.calls[0]?.[0]).toBe("Delivery review reminder");
+    await run(true, 12);
     expect(show).toHaveBeenCalledTimes(2);
   });
+
+  it.each([true, false])("keeps the unreadable alert in the final hour with reminders %s", async enabled => {
+    const { deps, show } = fixture();
+    let visible = true;
+    const notify = createMarketNotifier({ ...deps, now: () => NOW + 12 * hour, reviewWarnings: () => enabled,
+      readInbox: async () => !visible ? [] : (await deps.readInbox()).map(row => ({ ...row, event: "unreadable" as const, stage: "soon" as const })) });
+    await notify.catchUp();
+    visible = false;
+    await notify.catchUp();
+    visible = true;
+    await notify.catchUp();
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show.mock.calls[0]?.[0]).toContain("can't be read");
+    notify.dispose();
+  });
+});
+
+it("keeps a click until the new page subscribes and sends it only once", async () => {
+  const open = vi.fn(async () => {});
+  const send = vi.fn();
+  const target = marketNoticeTarget(open, send);
+  const job = { jobId: "j", role: "buying" as const };
+  await target.open(job);
+  expect(open).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+  target.subscribed();
+  target.subscribed();
+  expect(send).toHaveBeenCalledExactlyOnceWith(job);
+  await target.open(job);
+  expect(send).toHaveBeenCalledTimes(2);
+  target.reset();
+  await target.open(job);
+  expect(send).toHaveBeenCalledTimes(2);
+  target.subscribed();
+  expect(send).toHaveBeenCalledTimes(3);
 });

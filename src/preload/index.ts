@@ -779,6 +779,7 @@ const api = {
   onMarketOpen: (listener: (job?: {jobId:string;role:"buying"|"working"}) => void): (() => void) => {
     const handler = (_event:unknown, job?:{jobId:string;role:"buying"|"working"}): void => listener(job);
     ipcRenderer.on("agenc:market:open", handler);
+    void ipcRenderer.invoke("agenc:market:openReady").catch(() => {});
     return () => ipcRenderer.removeListener("agenc:market:open", handler);
   },
   onMarketState: (listener: (state: MarketHostState) => void): (() => void) => {

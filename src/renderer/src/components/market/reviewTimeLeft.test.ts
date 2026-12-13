@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { ReviewTimeLeft } from "./MarketJobs.js";
+import { ReviewTimeLeft, reviewRowWarning } from "./MarketJobs.js";
 
 it("shows the buyer countdown and warns only under twelve hours", () => {
   const render = (autoApproveAt: number | null, role: "working" | "buying" = "buying") =>
@@ -14,4 +14,13 @@ it("shows the buyer countdown and warns only under twelve hours", () => {
   expect(render(0)).toContain("Review time ended");
   expect(render(null)).toBe("");
   expect(render(1000, "working")).toBe("");
+});
+
+it("tints only live buyer rows strictly inside the warning window", () => {
+  const job = { role: "buying", status: "delivered", autoApproveAt: 43_200_000 } as const;
+  expect(reviewRowWarning(job, 0)).toBe(false);
+  expect(reviewRowWarning(job, 1)).toBe(true);
+  expect(reviewRowWarning(job, job.autoApproveAt)).toBe(false);
+  expect(reviewRowWarning({ ...job, role: "working" }, 1)).toBe(false);
+  expect(reviewRowWarning({ ...job, status: "paid" }, 1)).toBe(false);
 });

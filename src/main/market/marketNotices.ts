@@ -215,6 +215,26 @@ export function offerAskNotice(ask: MarketOfferAsk): { readonly id: string; read
   return { id: `offer:${ask.id}`, title: titles[ask.kind], body: `${cost}Open AgenC to say yes or no.` };
 }
 
+/** Keep the last click until the trusted renderer has subscribed, including cold starts. */
+export function marketNoticeTarget(openWindow: () => Promise<void>, send: (job?: JobLink) => void) {
+  let ready = false;
+  let pending: { job: JobLink | undefined } | undefined;
+  function flush() {
+    if (!ready || !pending) return;
+    send(pending.job);
+    pending = undefined;
+  }
+  return {
+    reset() { ready = false; },
+    subscribed() { ready = true; flush(); },
+    async open(job?: JobLink) {
+      pending = { job };
+      await openWindow();
+      flush();
+    },
+  };
+}
+
 /** Returns the function to hand every wallet event to. It never throws. */
 export function createMarketNotifier(deps: MarketNotifierDeps) {
   const now = deps.now ?? Date.now;
@@ -264,7 +284,6 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
     if (deps.readInbox) {
       // The wallet inbox carries buyer decisions. Look up seller outcomes in
       // the readonly journal; jobs.get can advance a live payment workflow.
-      if (!jobId.startsWith("earn_")) return;
       let before: string | undefined;
       while (!job) {
         const page = await deps.call("jobs.list", {role:"working",limit:50,before});
@@ -319,11 +338,23 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
   let queue: Promise<void> = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  // Read the latest state once per queued key. Remove the key as the read
+  // starts so an event during that read can request one more pass.
+  const pending = new Set<string>();
+  const enqueue = (key: string, read: () => Promise<void>, failed?: () => void) => {
+    if (disposed || pending.has(key)) return queue;
+    pending.add(key);
+    queue = queue.then(async () => {
+      pending.delete(key);
+      if (!disposed) await read();
+    }).catch(() => failed?.());
+    return queue;
+  };
   const catchUp = () => {
     if (disposed || !deps.readInbox || !deps.port) return queue;
-    queue = queue.then(async () => {
-      if (disposed) return;
+    return enqueue("inbox", async () => {
       await loaded;
+      if (disposed) return;
       const rows = await deps.readInbox!();
       if (disposed) return;
       clearTimeout(timer);
@@ -333,42 +364,57 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
       const active = new Set(rows.map(row => row.id));
       const warnings = deps.reviewWarnings?.() ?? true;
       const reminderId = (row: JobAction) => "review-warning:" + row.jobId + ":" + row.dueAt;
-      for (const row of rows) active.add(reminderId(row));
       let dirty = false;
-      for (const id of announced.keys()) if (!active.has(id)) {announced.delete(id); dirty = true;}
+      for (const id of announced.keys()) {
+        // Inbox snapshots may temporarily omit a live delivery, even across restarts.
+        if (id.startsWith("review-warning:") || id.startsWith("review-unreadable:")) {
+          const deadline = Number(id.slice(id.lastIndexOf(":") + 1));
+          if (deadline > clock) {
+            next = Math.min(next, deadline);
+            continue;
+          }
+        } else if (active.has(id)) continue;
+        announced.delete(id);
+        dirty = true;
+      }
       const notifications: (() => void)[] = [];
       for (const row of rows) {
         const review = row.role === "buying" && (row.event === "review" || row.event === "unreadable");
+        const noticeId = review && row.event === "unreadable" && row.dueAt !== null && row.dueAt > clock
+          ? "review-unreadable:" + row.jobId + ":" + row.dueAt : row.id;
+        const seen = announced.get(noticeId) ?? announced.get(row.id) ?? -1;
         if (review && row.dueAt !== null && row.dueAt > clock) {
           const key = reminderId(row);
           // The previous version already sent a one-hour notice for "soon".
           const previous = announced.get(key) ?? ((announced.get(row.id) ?? -1) >= ranks.soon ? 1 : -1);
-          for (const [index, hours] of [12, 1].entries()) {
-            const at = row.dueAt - hours * 3_600_000;
-            if (at > clock) {
-              next = Math.min(next, at);
-            } else if (warnings && previous < index) {
-              announced.set(key, index);
-              dirty = true;
-              // A first unreadable-delivery alert already includes the deadline.
-              if (row.event === "unreadable" && row.stage === "new" && !announced.has(row.id)) continue;
-              const title = hours === 12 ? "Delivery review reminder" : "Final hour to review a delivery";
+          const left = row.dueAt - clock;
+          const hour = 3_600_000;
+          const level = left <= hour ? 1 : left <= 12 * hour ? 0 : -1;
+          next = Math.min(next, row.dueAt - (level === -1 ? 12 : level === 0 ? 1 : 0) * hour);
+          // Catch up with only the most urgent warning. An unreadable delivery
+          // must still get its own safety notice, even with reminders disabled.
+          if (warnings && previous < level) {
+            announced.set(key, level);
+            dirty = true;
+            if (row.event !== "unreadable" || seen >= 0) {
+              const title = level === 0 ? "Delivery review reminder" : "Final hour to review a delivery";
               const body = row.event === "unreadable" ? unreadableNoticeBody(row.dueAt, clock)
                 : "Review ends " + plainWait(row.dueAt, clock) + ". Open the job before it can pay automatically.";
               notifications.push(() => deps.port?.show(title, body, () => deps.openMarket({jobId:row.jobId, role:row.role})));
             }
           }
-          next = Math.min(next, row.dueAt);
+          if (row.event === "review" && announced.has(key)) continue;
         }
         // Keep the initial delivery notice, but don't add the generic one-hour alert.
-        if (review && row.dueAt !== null && row.stage === "soon") continue;
+        if (review && row.dueAt !== null && row.stage === "soon"
+            && (row.event !== "unreadable" || seen >= 0)) continue;
         if (row.dueAt !== null) {
           const soon = row.dueAt - 3_600_000;
           if (soon > clock) next = Math.min(next, soon);
           else if (row.dueAt > clock) next = Math.min(next, row.dueAt);
         }
-        if ((announced.get(row.id) ?? -1) >= ranks[row.stage]) continue;
-        announced.set(row.id,ranks[row.stage]);
+        if (seen >= ranks[row.stage]) continue;
+        announced.set(noticeId, ranks[row.stage]);
         dirty = true;
         const body = row.event === "unreadable"
           ? unreadableNoticeBody(row.dueAt, clock) :
@@ -381,25 +427,24 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
       if (!disposed) for (const show of notifications) show();
       if (!disposed && Number.isFinite(next)) timer = setTimeout(catchUp, Math.min(2_147_483_647, Math.max(1, next - now())));
       timer?.unref?.();
-    }).catch(() => {
+    }, () => {
       clearTimeout(timer);
       if (!disposed) {timer = setTimeout(catchUp, 60_000); timer.unref?.();}
     });
-    return queue;
   };
   const notify = (event: WalletEvent) => {
     if (disposed) return;
     if (event.type === "overview" || event.type === "job") void catchUp();
     if (deps.port === null) return;
     if ((event.type === "overview" || event.type === "approval") && deps.awaitingPublication?.()) {
-      queue = queue.then(async () => {
+      void enqueue("publication", async () => {
         if (deps.awaitingPublication?.()) await deps.call("overview", {});
-      }).catch(() => {});
+      });
     }
-    if (event.type === "job") {
-      queue = queue.then(() => onJob(event.jobId)).catch(() => {});
+    if (event.type === "job" && (!deps.readInbox || event.jobId.startsWith("earn_"))) {
+      void enqueue(`job:${event.jobId}`, () => onJob(event.jobId));
     } else if (event.type === "approval") {
-      queue = queue.then(() => onApproval(event.approvalId)).catch(() => {});
+      void enqueue(`approval:${event.approvalId}`, () => onApproval(event.approvalId));
     }
   };
   return Object.assign(notify, {catchUp, dispose() {disposed = true; clearTimeout(timer);}});
