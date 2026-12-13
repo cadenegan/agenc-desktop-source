@@ -44,6 +44,7 @@ export interface MarketNotifierDeps {
   readonly call: (method: WalletMethod, params: unknown) => Promise<MarketCallResult>;
   /** Bring the app forward on the Market view. */
   readonly openMarket: (job?: JobLink) => void;
+  readonly reviewWarnings?: () => boolean;
   readonly readInbox?: () => Promise<readonly JobAction[]>;
   /** True while the person is looking at the app, where a hire already shows a card. */
   readonly appFocused: () => boolean;
@@ -330,10 +331,37 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
       const clock = now();
       const labels = {review:"Review a delivery", dispute:"Review a dispute", refund:"Check a refund", unreadable:"A delivery can't be read"};
       const active = new Set(rows.map(row => row.id));
+      const warnings = deps.reviewWarnings?.() ?? true;
+      const reminderId = (row: JobAction) => "review-warning:" + row.jobId + ":" + row.dueAt;
+      for (const row of rows) active.add(reminderId(row));
       let dirty = false;
       for (const id of announced.keys()) if (!active.has(id)) {announced.delete(id); dirty = true;}
       const notifications: (() => void)[] = [];
       for (const row of rows) {
+        const review = row.role === "buying" && (row.event === "review" || row.event === "unreadable");
+        if (review && row.dueAt !== null && row.dueAt > clock) {
+          const key = reminderId(row);
+          // The previous version already sent a one-hour notice for "soon".
+          const previous = announced.get(key) ?? ((announced.get(row.id) ?? -1) >= ranks.soon ? 1 : -1);
+          for (const [index, hours] of [12, 1].entries()) {
+            const at = row.dueAt - hours * 3_600_000;
+            if (at > clock) {
+              next = Math.min(next, at);
+            } else if (warnings && previous < index) {
+              announced.set(key, index);
+              dirty = true;
+              // A first unreadable-delivery alert already includes the deadline.
+              if (row.event === "unreadable" && row.stage === "new" && !announced.has(row.id)) continue;
+              const title = hours === 12 ? "Delivery review reminder" : "Final hour to review a delivery";
+              const body = row.event === "unreadable" ? unreadableNoticeBody(row.dueAt, clock)
+                : "Review ends " + plainWait(row.dueAt, clock) + ". Open the job before it can pay automatically.";
+              notifications.push(() => deps.port?.show(title, body, () => deps.openMarket({jobId:row.jobId, role:row.role})));
+            }
+          }
+          next = Math.min(next, row.dueAt);
+        }
+        // Keep the initial delivery notice, but don't add the generic one-hour alert.
+        if (review && row.dueAt !== null && row.stage === "soon") continue;
         if (row.dueAt !== null) {
           const soon = row.dueAt - 3_600_000;
           if (soon > clock) next = Math.min(next, soon);

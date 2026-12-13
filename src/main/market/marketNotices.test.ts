@@ -403,3 +403,53 @@ it("keeps every live reminder across a large inbox and a backward clock adjustme
   expect(show).toHaveBeenCalledTimes(401);
   second.dispose();
 });
+describe("buyer delivery reminders", () => {
+  const hour = 3_600_000;
+  function fixture() {
+    const row = { id: "delivery", jobId: "j", agentId: "a", role: "buying" as const,
+      title: "Example", event: "review" as const, dueAt: NOW + 13 * hour };
+    const show = vi.fn();
+    const deps = { port: { show }, call: vi.fn(), openMarket: vi.fn(), appFocused: () => false,
+      readInbox: async () => [{ ...row, stage: Date.now() >= row.dueAt - hour ? "soon" as const : "new" as const }] };
+    return { deps, show };
+  }
+
+  it("wakes at both thresholds without a wallet event and opens the buyer job", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(NOW);
+      const { deps, show } = fixture();
+      const notify = createMarketNotifier(deps);
+      await notify.catchUp();
+      show.mockClear();
+      await vi.advanceTimersByTimeAsync(hour - 1);
+      expect(show).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(show.mock.calls[0]?.[1]).toContain("12 hours");
+      await vi.advanceTimersByTimeAsync(11 * hour);
+      await notify.catchUp();
+      expect(show).toHaveBeenCalledTimes(2);
+      show.mock.calls[1]![2]();
+      expect(deps.openMarket).toHaveBeenCalledWith({ jobId: "j", role: "buying" });
+      expect(deps.call).not.toHaveBeenCalled();
+      notify.dispose();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("catches up across restarts only while review is open, respecting the switch", async () => {
+    const { deps, show } = fixture();
+    const historyFile = join(mkdtempSync(join(tmpdir(), "review-")), "seen.json");
+    const run = async (enabled: boolean, now: number) => {
+      const notify = createMarketNotifier({ ...deps, historyFile, now: () => now, reviewWarnings: () => enabled,
+        readInbox: async () => (await deps.readInbox()).map(row => ({ ...row, stage: "soon" as const })) });
+      await notify.catchUp();
+      notify.dispose();
+    };
+    await run(false, NOW + 12 * hour);
+    await run(true, NOW + 13 * hour);
+    expect(show).not.toHaveBeenCalled();
+    await run(true, NOW + 12 * hour);
+    await run(true, NOW + 12 * hour);
+    expect(show).toHaveBeenCalledTimes(2);
+  });
+});

@@ -52,7 +52,7 @@ import { TerminalHost, registerTerminalIpc } from "./terminal.js";
 import { registerLocalModelsIpc } from "./localModelsIpc.js";
 import { createMarketHost } from "./market/marketBoot.js";
 import { shellDocumentUrl, trustedShellSender } from "./trustedSender.js";
-import { registerMarketIpc } from "./market/marketIpc.js";
+import { registerMarketIpc, reviewWarningsEnabled } from "./market/marketIpc.js";
 import { CustomAgents } from "./outsideAgents/customAgents.js";
 import { outsideAgentsEnabled, registerOutsideAgentsIpc } from "./outsideAgents/outsideAgentsIpc.js";
 import { createMarketConnections, createOutsideAgentLauncher, createOutsideChatHost, createPickSignIn } from "./outsideAgents/outsideAgentsBoot.js";
@@ -639,7 +639,9 @@ if (!gotLock) {
     });
     // The shell document owns local-model tools and the Market wallet.
     registerLocalModelsIpc(trustedMainWindow);
-    peerNetworkChanged = registerMarketIpc(marketHost, trustedMainWindow);
+    peerNetworkChanged = registerMarketIpc(marketHost, trustedMainWindow, () => {
+      if (marketHost.state.status === "ready") void notifyMarket?.catchUp();
+    });
     marketHost.onWalletReplaced=()=>marketConnections?.walletReplaced("mainnet");
     registerMarketConnectIpc(marketConnections, trustedMainWindow);
     registerOutsideAgentsIpc({
@@ -657,6 +659,7 @@ if (!gotLock) {
     // even with the window in the background. Clicking one opens Market.
     notifyMarket = createMarketNotifier({
       port: electronMarketNoticePort(),
+      reviewWarnings: reviewWarningsEnabled,
       call: (method, params) => marketHost.call(method, params),
       offerAsks: () => marketHost.offers.asks(),
       offerOutcome: id => marketHost.offers.notice(id),

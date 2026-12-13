@@ -490,6 +490,19 @@ export function DisputeOffer({ job, agentName, now, confirming, busy, canAsk = t
   );
 }
 
+export function ReviewTimeLeft({ job, now }: {
+  job: Pick<JobView, "role" | "status" | "autoApproveAt">;
+  now: number;
+}) {
+  if (job.role !== "buying" || job.status !== "delivered" || job.autoApproveAt == null) return null;
+  const left = job.autoApproveAt - now;
+  if (left <= 0) return <span className="market-muted">Review time ended</span>;
+  const minutes = Math.ceil(left / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const time = hours ? hours + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "") : minutes + "m";
+  return <span className={left < 12 * 3_600_000 ? "market-warn" : "market-muted"}>Review time left: {time}</span>;
+}
+
 function JobRow({ job, features, agentName, focused, onFocused, refresh, walletNames, payers = [], workAsks }: {
   features: readonly string[];
   /** The worker cards waiting for the person: a held job's Submit card says its result is ready. */
@@ -675,6 +688,7 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, walletN
         <span className="market-job-main">
           <strong>{jobTitle(job.title)}</strong>
           <span className="market-muted">{workingJobText(seen, workAsks, jobStatusText(seen), now)}</span>
+          <ReviewTimeLeft job={seen} now={now} />
           {sellerRowStars(job) !== null && <span className="market-muted market-row-stars">{sellerRowStars(job)}</span>}
         </span>
         <span className="market-job-price">{price}</span>
