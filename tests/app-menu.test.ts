@@ -16,6 +16,21 @@ const actions = {
   openNotices: () => {},
 };
 
+it("routes both zoom-in keys, zoom out and reset to the UI setting", () => {
+  const changes: number[] = [];
+  const template = buildApplicationMenuTemplate({
+    platform: "linux", appName: "AgenC",
+    actions: { ...actions, resizeUi: delta => changes.push(delta) },
+  });
+  const view = template.find(item => item.label === "View");
+  const entries = Array.isArray(view?.submenu) ? view.submenu : [];
+  for (const entry of entries.filter(item => ["Zoom In", "Zoom Out", "Actual Size"].includes(String(item.label)))) {
+    (entry.click as (() => void))();
+    expect(entry.accelerator).toContain("CommandOrControl+");
+  }
+  expect(changes).toEqual([1, 1, -1, 0]);
+});
+
 describe("Help menu", () => {
   it("opens the open source notices", () => {
     let opened = 0;
@@ -134,3 +149,4 @@ describe.each<NodeJS.Platform>(["darwin", "linux", "win32"])(
     });
   },
 );
+
