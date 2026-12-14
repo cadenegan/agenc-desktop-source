@@ -29,6 +29,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { SentText } from "./SentText.js";
 import { settingsCache } from "../settingsData.js";
 import { useBrowserSuspension } from "../useBrowserSuspension.js";
 
@@ -1813,7 +1814,7 @@ const ChatUserMessage = memo(function ChatUserMessage({ item, mediaPaths, onRetr
       />
       {hasVisibleCopy && (
         <div className={`msg-user${item.delivery === "failed" ? " failed" : ""}`}>
-          <div className="msg-user-text">{renderUserTextWithMentions(presentation.text)}</div>
+          <SentText>{renderUserTextWithMentions(presentation.text)}</SentText>
         </div>
       )}
       {item.delivery === "failed" && !sendFailureHidden && (
@@ -2895,7 +2896,7 @@ export function Transcript({
               <div
                 className={`msg-user${item.delivery === "failed" ? " failed" : ""}`}
               >
-                {hasVisibleCopy && <div className="msg-user-text">{renderUserTextWithMentions(presentation.text)}</div>}
+                {hasVisibleCopy && <SentText>{renderUserTextWithMentions(presentation.text)}</SentText>}
                 {pictures.length > 0 && <PictureStrip compact part={{ id: item.id, paths: pictures, origin: "attached" }} onOpen={openPicture} />}
               </div>
             ) : null;
