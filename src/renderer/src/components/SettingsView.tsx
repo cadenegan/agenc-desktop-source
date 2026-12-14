@@ -247,6 +247,9 @@ const SHORTCUT_ROWS = settingRows("shortcuts", {
   newSession: { name: "New session", desc: "Start with your session defaults.", also: ["new chat"] },
   reconnect: { name: "Reconnect to the daemon", desc: "Reconnect without restarting the daemon." },
   modelPicker: { name: "Open the model picker", desc: "Choose a model from the chat screen." },
+  zoomIn: { name: "Zoom In", also: ["size"] },
+  zoomOut: { name: "Zoom Out", also: ["size"] },
+  actualSize: { name: "Actual Size", also: ["size", "reset"] },
   send: { name: "Send the message", also: ["enter"] },
   newline: { name: "Insert a newline", also: ["shift enter", "line break"] },
   searchSessions: { name: "Search sessions", also: ["ctrl k", "cmd k"] },
@@ -266,6 +269,9 @@ const ABOUT_ROWS = settingRows("about", {
 });
 
 const FIXED_SHORTCUTS: readonly { readonly keys: readonly string[]; readonly row: SettingRow }[] = [
+  { keys: ["Ctrl/Cmd", "+"], row: SHORTCUT_ROWS.zoomIn },
+  { keys: ["Ctrl/Cmd", "−"], row: SHORTCUT_ROWS.zoomOut },
+  { keys: ["Ctrl/Cmd", "0"], row: SHORTCUT_ROWS.actualSize },
   { keys: ["Enter"], row: SHORTCUT_ROWS.send },
   { keys: ["Shift", "Enter"], row: SHORTCUT_ROWS.newline },
   { keys: ["Ctrl/Cmd", "K"], row: SHORTCUT_ROWS.searchSessions },
