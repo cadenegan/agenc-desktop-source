@@ -491,7 +491,6 @@ async function createWindowOnce(): Promise<void> {
 }
 
 const noticeTarget = marketNoticeTarget(async () => {
-  stayOpenAfterAll();
   await createWindow();
   if (!mainWindow || mainWindow.isDestroyed()) {
     noticeTarget.reset();
@@ -689,6 +688,7 @@ if (!gotLock) {
         return (response.result as {actions:import("./../vendor/agenc-wallet/business.js").JobAction[]}).actions;
       },
       openMarket: job => {
+        stayOpenAfterAll();
         void noticeTarget.open(job).catch(() => console.warn("Could not open Market from a notification"));
       },
       appFocused: () => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.isFocused(),

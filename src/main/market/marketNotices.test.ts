@@ -518,6 +518,10 @@ describe("buyer delivery reminders", () => {
       notify.dispose();
     };
     await run(false, NOW + 12 * hour);
+    await run(false, NOW + 12 * hour);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show.mock.calls[0]?.[0]).toBe("Review a delivery");
+    show.mockClear();
     await run(true, NOW + 13 * hour);
     expect(show).not.toHaveBeenCalled();
     await run(true, NOW + 12 * hour);

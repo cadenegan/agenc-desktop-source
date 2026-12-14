@@ -405,16 +405,23 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
           }
           if (row.event === "review" && announced.has(key)) continue;
         }
-        // Keep the initial delivery notice, but don't add the generic one-hour alert.
-        if (review && row.dueAt !== null && row.stage === "soon"
-            && (row.event !== "unreadable" || seen >= 0)) continue;
+        // A first delivery still needs its normal notice when reminders are off.
+        // Record it as new so enabling reminders later can still warn the buyer.
+        let stage = row.stage;
+        if (review && row.dueAt !== null && stage === "soon") {
+          if (seen >= 0) continue;
+          if (row.event === "review") {
+            if (warnings || row.dueAt <= clock) continue;
+            stage = "new";
+          }
+        }
         if (row.dueAt !== null) {
           const soon = row.dueAt - 3_600_000;
           if (soon > clock) next = Math.min(next, soon);
           else if (row.dueAt > clock) next = Math.min(next, row.dueAt);
         }
-        if (seen >= ranks[row.stage]) continue;
-        announced.set(noticeId, ranks[row.stage]);
+        if (seen >= ranks[stage]) continue;
+        announced.set(noticeId, ranks[stage]);
         dirty = true;
         const body = row.event === "unreadable"
           ? unreadableNoticeBody(row.dueAt, clock) :
