@@ -141,6 +141,7 @@ export function SessionMenu({
   readonly onMove?: (session: SessionInfo, direction: -1 | 1) => void;
   readonly onClose: () => void;
 }): ReactNode {
+  const [deleting, setDeleting] = useState(false);
   const [prompt, setPrompt] = useState<PromptState>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -151,7 +152,7 @@ export function SessionMenu({
       : sessionLabel(session);
 
   useEffect(() => {
-    if (prompt !== null) return;
+    if (prompt !== null || deleting) return;
     const focusFrame = window.requestAnimationFrame(() => {
       const menu = menuRef.current;
       if (menu !== null) focusSessionMenuItem(menu, "first");
@@ -219,7 +220,7 @@ export function SessionMenu({
       window.removeEventListener("blur", dismiss);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [prompt, trigger]);
+  }, [prompt, deleting, trigger]);
 
   const estimatedMenuHeight = onMove === undefined ? 232 : 288;
   const position =
@@ -241,7 +242,7 @@ export function SessionMenu({
 
   return (
     <>
-      {prompt === null &&
+      {prompt === null && !deleting &&
         createPortal(
           <div
             className="session-menu session-actions-menu"
@@ -362,8 +363,7 @@ export function SessionMenu({
               type="button"
               role="menuitem"
               onClick={() => {
-                onTerminateSession(session);
-                onClose();
+                setDeleting(true);
               }}
             >
               <TrashIcon />
@@ -373,6 +373,22 @@ export function SessionMenu({
           document.body,
         )}
 
+      {deleting && <ChatDialog label="Delete chat?" className="routine-confirm" onClose={() => {
+        onClose(); window.requestAnimationFrame(() => trigger.focus());
+      }}>
+        <div onClick={event => event.stopPropagation()}>
+          <h2>Delete chat?</h2>
+          <p>“{menuLabel}” will be deleted. This cannot be undone.{session.status === "running" ? " Its running turn will stop." : ""}</p>
+          <div className="routine-form-actions">
+            <button autoFocus className="routine-button" onClick={() => {
+              onClose(); window.requestAnimationFrame(() => trigger.focus());
+            }}>Keep</button>
+            <button className="routine-button routine-delete" onClick={() => {
+              onTerminateSession(session); onClose();
+            }}>Delete</button>
+          </div>
+        </div>
+      </ChatDialog>}
       {prompt !== null && (
         <TextPrompt
           title={prompt === "rename" ? "Rename session" : "Move to group"}
