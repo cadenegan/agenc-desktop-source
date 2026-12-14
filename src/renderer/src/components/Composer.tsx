@@ -1782,8 +1782,12 @@ export function Composer({
       if ((event.key === "Enter" && (!parity || !event.shiftKey)) || event.key === "Tab") {
         event.preventDefault();
         const item = mentionMatches[activeMentionIndex] ?? mentionMatches[0];
-        // An agent's command typed whole runs on Enter, as in its own CLI; Tab still completes it.
-        if (agentSlashMenu && event.key === "Enter" && item?.slug === mention.query) { setMention(null); send(); return; }
+        // A whole command runs only on the configured send shortcut. Plain Enter otherwise completes it.
+        if (agentSlashMenu && item?.slug === mention.query && sendsMessage(event, modifiedSend, window.agenc.platform)) {
+          setMention(null);
+          send();
+          return;
+        }
         if (item !== undefined) applyMention(item);
         return;
       }
