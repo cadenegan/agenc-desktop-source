@@ -25,7 +25,7 @@ export function SentText({ children }: { children: ReactNode }) {
   }, [children]);
   const collapsed = long && !open;
   return <>
-    <div id={id} ref={ref} className="msg-user-text" style={collapsed
+    <div id={long ? id : undefined} ref={ref} className="msg-user-text" style={collapsed
       ? { maxHeight: height, overflow: "hidden", maskImage: "linear-gradient(black 90%, transparent)" } : undefined}>{children}</div>
     {long && <button type="button" aria-controls={id} aria-expanded={open}
       onClick={() => setOpen(value => !value)}>{open ? "Show less" : "Show more"}</button>}
