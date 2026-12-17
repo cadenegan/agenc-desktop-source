@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { JobView, Money } from "../../../../vendor/agenc-wallet/types.js";
 import type { ReviewAction, ReviewAttachment, ReviewQuote, ReviewRecord } from "../../../../vendor/agenc-wallet/reviews.js";
-import { formatSol } from "../../../../vendor/agenc-wallet/format.js";
+import { exactAmount, formatSol } from "../../../../vendor/agenc-wallet/format.js";
 import { deliveryFileProblem, MAX_DELIVERY_FILE_BYTES } from "../../../../vendor/agenc-wallet/delivery-files.js";
 import { marketCall, marketDollars, scheduleMarketRead } from "../../market.js";
 import { whenWords } from "./JobTerms.js";
@@ -65,13 +65,16 @@ export function forgetQuietTries(): void { activeRounds.clear(); inactiveRounds.
  * (0.1.29 E2E).
  */
 export function recordWithHistory(terms: ReviewRecord, page: ReviewRecord, entries: ReviewRecord["entries"], missing: boolean): ReviewRecord {
-  return { ...terms, ...page, quote: terms.quote, termsAvailable: terms.termsAvailable, draft: terms.draft,
+  // A later check of this same quote can prove a file is missing. A short read can never grant payment.
+  const quote = terms.quote && page.quote?.id === terms.quote.id && page.quote.canPay === false && page.quote.missingRequiredFiles?.length
+    ? { ...terms.quote, canPay: false, missingRequiredFiles: page.quote.missingRequiredFiles } : terms.quote;
+  return { ...terms, ...page, quote, termsAvailable: terms.termsAvailable, draft: terms.draft,
     resubmitBy: terms.resubmitBy, entries: [...entries], historyAvailable: page.historyAvailable && !missing };
 }
 
 /** True when the record came back whole. */
 export const reviewRecordWhole = (record: ReviewRecord | null | undefined) =>
-  !!record && record.termsAvailable && record.historyAvailable;
+  !!record && record.termsAvailable && record.historyAvailable && record.quote?.canPay !== null;
 
 export function useReviewRecord(job: JobView, open: boolean) {
   const limited = useContext(ReviewLimit);
@@ -118,7 +121,7 @@ export function useReviewRecord(job: JobView, open: boolean) {
     setTermsReading(reading);
     setLoaded(prev => prev?.settled ? { ...prev, settled: false } : prev);
     void (async () => {
-      const terms = await marketCall("jobs.reviewRecord", { jobId: job.id, termsOnly: true })
+      let terms = await marketCall("jobs.reviewRecord", { jobId: job.id, termsOnly: true })
         .finally(() => setTermsReading(now => now === reading ? null : now));
       if (!current) return;
       setLoaded({ ...snapshot, record: terms });
@@ -131,7 +134,8 @@ export function useReviewRecord(job: JobView, open: boolean) {
         if (!current) return;
         entries.unshift(...page.entries);
         missing ||= page.historyIncomplete === true;
-        setLoaded({ ...snapshot, record: recordWithHistory(terms, page, entries, missing) });
+        terms = recordWithHistory(terms, page, entries, missing);
+        setLoaded({ ...snapshot, record: terms });
         before = page.continuation;
         if (!before || seen.has(before)) break;
         seen.add(before);
@@ -220,13 +224,13 @@ export function ReviewTerms({ action, quote, job, payers = [] }: { action: Revie
   const paidFrom = action === "change" ? null : reviewPayerWords(quote, payers);
   const rows = [
     ["Price held", reviewAmount(job.price)],
-    ["Estimated network fee", reviewAmount(quote.fee)],
+    ["Estimated network fee", job.price.mint ? exactAmount(quote.fee) : reviewAmount(quote.fee)],
     ...(action === "change" ? [] : [
       ["Seller’s bond at risk", reviewAmount(quote.bond)],
       ["Refundable seller deposit", reviewAmount(quote.disputeRent)],
       ...(action === "reject" ? [["Buyer’s record cost", reviewAmount(quote.rejectionRent)]] : []),
     ]),
-    ...(action !== "change" ? [["Total needed now", reviewAmount(action === "dispute" ? quote.disputeTotal : quote.rejectionTotal)]] : []),
+    ...(action !== "change" ? [["Total needed now", action === "dispute" && quote.bond.mint ? exactAmount(quote.bond) + " + " + exactAmount(quote.disputeTotal) : reviewAmount(action === "dispute" ? quote.disputeTotal : quote.rejectionTotal)]] : []),
     ...(paidFrom !== null ? [["Paid from", paidFrom]] : []),
     [action === "dispute" ? "Dispute by" : "Review by", date(quote.reviewEndsAt)],
     ...(action === "change" ? [["Estimated revised deadline", quote.estimatedResubmitBy === null ? "No fixed deadline" : date(quote.estimatedResubmitBy)]] : []),

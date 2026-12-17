@@ -52,7 +52,7 @@ import { TerminalHost, registerTerminalIpc } from "./terminal.js";
 import { registerLocalModelsIpc } from "./localModelsIpc.js";
 import { createMarketHost } from "./market/marketBoot.js";
 import { shellDocumentUrl, trustedShellSender } from "./trustedSender.js";
-import { registerMarketIpc } from "./market/marketIpc.js";
+import { registerMarketIpc, reviewWarningsEnabled } from "./market/marketIpc.js";
 import { CustomAgents } from "./outsideAgents/customAgents.js";
 import { outsideAgentsEnabled, registerOutsideAgentsIpc } from "./outsideAgents/outsideAgentsIpc.js";
 import { createMarketConnections, createOutsideAgentLauncher, createOutsideChatHost, createPickSignIn } from "./outsideAgents/outsideAgentsBoot.js";
@@ -63,7 +63,7 @@ import { marketSecretExists } from "./market/marketSecrets.js";
 import { readMarketNetwork } from "./market/marketHost.js";
 import { createDelegationHost, delegationEnabled } from "./delegation/delegationBoot.js";
 import { MARKET_EARNING_CHANNEL, MARKET_EVENT_CHANNEL, MARKET_OPEN_CHANNEL, MARKET_STATE_CHANNEL } from "../shared/market.js";
-import { createMarketNotifier, electronMarketNoticePort } from "./market/marketNotices.js";
+import { createMarketNotifier, electronMarketNoticePort, marketNoticeTarget } from "./market/marketNotices.js";
 import { createRoomResultWatch } from "./market/roomResultReady.js";
 import { chatCards } from "./market/chatCards.js";
 import { workAnswers } from "./market/workAnswers.js";
@@ -77,7 +77,7 @@ import {
   buildApplicationMenuTemplate,
   type MenuShortcuts,
 } from "./app-menu.js";
-import { windowChromeOptions } from "./windowChrome.js";
+import { watchWindowVisibility, windowChromeOptions } from "./windowChrome.js";
 import { resolvePluginLogo } from "./pluginLogos.js";
 import { resolvePackagedAgencHome } from "./privateCoreRuntime.js";
 import { synchronizeDockIcon } from "./dockIcon.js";
@@ -189,9 +189,14 @@ const trustedMainWindow = trustedShellSender(() => mainWindow, shellUrl);
 const sendToMainWindow = (channel: string, payload: unknown): void => {
   if (mainWindow !== null && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 };
+// The wallet announces a quote before its chat is known. A reused quote can
+// also move to another chat without a new wallet event. Refresh the UI only.
+chatCards.onNoted = approvalId => {
+  if (approvalId.startsWith("work_")) sendToMainWindow(MARKET_EVENT_CHANNEL, { type: "approval", approvalId });
+};
 // A held job's room result that is ready asks for its Submit card by itself (roomResultReady.ts).
 const roomResults = createRoomResultWatch({
-  call: (method, params) => marketHost.call(method as Parameters<typeof marketHost.call>[0], params),
+  call: (method, params) => marketHost.call(method as Parameters<typeof marketHost.call>[0], { ...params, workWatch: true }),
   cards: chatCards,
   answers: workAnswers,
 });
@@ -352,6 +357,10 @@ async function createWindowOnce(): Promise<void> {
     },
   });
   mainWindow = createdWindow;
+  noticeTarget.reset();
+  createdWindow.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+    if (mainWindow === createdWindow && mainFrame && !inPlace) noticeTarget.reset();
+  });
 
   // Same explicit lifecycle on macOS, Linux and Windows. Minimize keeps the
   // existing app/daemon alive; this never installs a hidden background service.
@@ -386,25 +395,12 @@ async function createWindowOnce(): Promise<void> {
 
   // Chromium reports the unthrottled document as visible. Publish the native
   // state for UI effects that only run on screen, including voice capture.
-  let windowVisible = false;
-  const publishVisibility = (visible: boolean): void => {
-    windowVisible = visible;
+  watchWindowVisibility(createdWindow, process.platform, (visible) => {
+    if (!visible) roomResults.showSubmits([]);
     if (createdWindow.isDestroyed() || createdWindow.webContents.isDestroyed()) return;
     browserPane.setWindowVisible(visible);
     createdWindow.webContents.send("agenc:windowVisibilityChanged", visible);
-  };
-  createdWindow.on("show", () => publishVisibility(true));
-  createdWindow.on("hide", () => publishVisibility(false));
-  createdWindow.on("minimize", () => publishVisibility(false));
-  // On macOS, show and hide already come from the native occlusion callback.
-  if (process.platform !== "darwin") {
-    const publishRestored = (): void => publishVisibility(
-      createdWindow.isVisible() && !createdWindow.isMinimized(),
-    );
-    createdWindow.on("restore", publishRestored);
-    createdWindow.on("maximize", publishRestored);
-  }
-  createdWindow.webContents.on("dom-ready", () => publishVisibility(windowVisible));
+  });
 
   // macOS removes its traffic-light controls while a window is fullscreen.
   // The renderer uses this state to reclaim that titlebar space for the
@@ -428,6 +424,7 @@ async function createWindowOnce(): Promise<void> {
   // Shells outlive nothing: closing the window they belong to kills them.
   const windowId = createdWindow.id;
   createdWindow.on("closed", () => {
+    roomResults.showSubmits([]);
     closeNativeMarketSessions();
     browserMcp.revokeWindow(windowId);
     bridge.resetDesktopToolBindings();
@@ -485,6 +482,17 @@ async function createWindowOnce(): Promise<void> {
 
   void createdWindow.loadURL(shellUrl);
 }
+
+const noticeTarget = marketNoticeTarget(async () => {
+  await createWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    noticeTarget.reset();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}, job => mainWindow?.webContents.send(MARKET_OPEN_CHANNEL, job));
 
 function createWindow(): Promise<void> {
   if (mainWindow !== null && !mainWindow.isDestroyed()) {
@@ -640,7 +648,9 @@ if (!gotLock) {
     });
     // The shell document owns local-model tools and the Market wallet.
     registerLocalModelsIpc(trustedMainWindow);
-    peerNetworkChanged = registerMarketIpc(marketHost, trustedMainWindow);
+    peerNetworkChanged = registerMarketIpc(marketHost, trustedMainWindow, roomResults.showSubmits, () => {
+      if (marketHost.state.status === "ready") void notifyMarket?.catchUp();
+    });
     marketHost.onWalletReplaced=()=>marketConnections?.walletReplaced("mainnet");
     registerMarketConnectIpc(marketConnections, trustedMainWindow);
     registerOutsideAgentsIpc({
@@ -656,8 +666,12 @@ if (!gotLock) {
     });
     // A delivery, a hire waiting for a yes and pay that came in are announced
     // even with the window in the background. Clicking one opens Market.
+    ipcMain.handle("agenc:market:openReady", event => {
+      if (trustedMainWindow(event)) noticeTarget.subscribed();
+    });
     notifyMarket = createMarketNotifier({
       port: electronMarketNoticePort(),
+      reviewWarnings: reviewWarningsEnabled,
       call: (method, params) => marketHost.call(method, params),
       offerAsks: () => marketHost.offers.asks(),
       offerOutcome: id => marketHost.offers.notice(id),
@@ -668,13 +682,8 @@ if (!gotLock) {
         return (response.result as {actions:import("./../vendor/agenc-wallet/business.js").JobAction[]}).actions;
       },
       openMarket: job => {
-        // Opening the app from a notice keeps it open, even while its quit waited for a paid job.
         stayOpenAfterAll();
-        if (mainWindow === null || mainWindow.isDestroyed()) return;
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-        mainWindow.webContents.send(MARKET_OPEN_CHANNEL,job);
+        void noticeTarget.open(job).catch(() => console.warn("Could not open Market from a notification"));
       },
       appFocused: () => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.isFocused(),
       historyFile: join(desktopUserDataPath, "wallet", "notices.json"),

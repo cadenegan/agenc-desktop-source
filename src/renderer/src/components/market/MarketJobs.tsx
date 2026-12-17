@@ -38,7 +38,7 @@ import { ReviewNeedsMoney } from "./ReviewNeedsMoney.js";
 import { ActionError, Stars, openWebAddress, useAction } from "./parts.js";
 import { DeliveryAddresses, DeliveryText } from "./DeliveryText.js";
 import { approveAndPayLabel } from "./plainWords.js";
-import { approveBlocked, TERMS_UNREAD } from "./approveBlocked.js";
+import { approveBlocked, CHECKING_FILES, TERMS_UNREAD } from "./approveBlocked.js";
 import type { Money } from "../../../../vendor/agenc-wallet/types.js";
 import {
   disputeWarning,
@@ -490,6 +490,24 @@ export function DisputeOffer({ job, agentName, now, confirming, busy, canAsk = t
   );
 }
 
+export function reviewRowWarning(job: Pick<JobView, "role" | "status" | "autoApproveAt">, now: number): boolean {
+  return job.role === "buying" && job.status === "delivered" && job.autoApproveAt != null
+    && job.autoApproveAt > now && job.autoApproveAt - now < 12 * 3_600_000;
+}
+
+export function ReviewTimeLeft({ job, now }: {
+  job: Pick<JobView, "role" | "status" | "autoApproveAt">;
+  now: number;
+}) {
+  if (job.role !== "buying" || job.status !== "delivered" || job.autoApproveAt == null) return null;
+  const left = job.autoApproveAt - now;
+  if (left <= 0) return <span className="market-muted">Review time ended</span>;
+  const minutes = Math.ceil(left / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const time = hours ? hours + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "") : minutes + "m";
+  return <span className={reviewRowWarning(job, now) ? "market-warn" : "market-muted"}>Review time left: {time}</span>;
+}
+
 /**
  * What differs between an opened job's row in the list and the same job read whole (`jobs.get`), or null when they
  * agree. A list read while the window rested can be older than the whole read (0.1.30: a delivered job's row still said
@@ -501,7 +519,8 @@ export function staleRowKey(row: JobView, whole: JobView, state: WholeJobState):
   return `${row.id} ${row.status}>${whole.status} ${String(row.canApprove)}>${String(whole.canApprove)}`;
 }
 
-function JobRow({ job, features, agentName, focused, onFocused, refresh, recheckJobs, walletNames, payers = [], workAsks }: {
+function JobRow({ job, stale, features, agentName, focused, onFocused, refresh, recheckJobs, walletNames, payers = [], workAsks }: {
+  readonly stale?: boolean;
   features: readonly string[];
   /** The worker cards waiting for the person: a held job's Submit card says its result is ready. */
   readonly workAsks?: readonly WorkerQuote[];
@@ -547,6 +566,7 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, recheck
   const [references, setReferences] = useState<ReviewDraft["attachments"]>([]);
   const { record, retry, showGaps, paused, reading: termsReading } = useReviewRecord(job, open);
   const paymentBlocked = job.canApprove && record?.quote?.canPay === false;
+  const checkingFiles = job.canApprove && record?.quote?.canPay === null;
   // The seller's row reads a turn-down as soon as it shows the buyer's reason (rt16-b bug 2).
   const seen = sellerTurnDownView(job, record, now);
   // 0.1.22 K: a decision the wallet knows was not sent. The job says so, and where the job still allows it,
@@ -692,11 +712,12 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, recheck
 
   return (
     <li className={`market-job${open ? " open" : ""}`} ref={row}>
-      <button type="button" className="market-job-row" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
+      <button type="button" className={reviewRowWarning(seen, now) ? "market-job-row market-warn" : "market-job-row"} aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
         <span className={`market-status market-status-${statusTone(seen, now)}`}>{statusLabel(seen, now)}</span>
         <span className="market-job-main">
           <strong>{jobTitle(job.title)}</strong>
           <span className="market-muted">{workingJobText(seen, workAsks, jobStatusText(seen), now)}</span>
+          <ReviewTimeLeft job={seen} now={now} />
           {sellerRowStars(job) !== null && <span className="market-muted market-row-stars">{sellerRowStars(job)}</span>}
         </span>
         <span className="market-job-price">{price}</span>
@@ -705,7 +726,7 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, recheck
         </svg>
       </button>
       {open && (
-        <div className="market-job-panel" id={panelId}>
+        <fieldset className="market-job-panel" id={panelId} disabled={stale || staleRowKey(job, whole, read.state) !== null}>
           {features.includes("child-hires") && <SupplierTimeline job={job}/>}
           {"modelUsage" in whole && whole.modelUsage != null && <JobMargin
             usage={whole.modelUsage as import("react").ComponentProps<typeof JobMargin>["usage"]}
@@ -761,6 +782,9 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, recheck
           {record === null && showGaps && <p role="status">Review details are unavailable. <button className="market-link" onClick={retry}>Try again</button></p>}
           {job.canApprove && plain && !record?.quote && termsReading && <p className="market-muted"><MarketTicker text="reading the costs" /></p>}
           {job.canApprove && plain && record?.termsAvailable === false && !paused && !termsReading && <p className="market-muted" role="status">{TERMS_UNREAD}</p>}
+          {checkingFiles && plain && <p className="market-muted" role="status">
+            {CHECKING_FILES} {paused && !termsReading && <button type="button" className="market-link" disabled={action.busy} onClick={retry}>Check the delivery again</button>}
+          </p>}
           {paymentBlocked && plain && <p className="market-muted" role="status">
             Payment is unavailable. <button type="button" className="market-link" disabled={action.busy} onClick={retry}>Check the delivery again</button>
           </p>}
@@ -806,8 +830,8 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, recheck
               onChange={(quote) => { const reviewed = record.quote!.id; setStars(quote && { reviewQuoteId: reviewed, quote }); }} />}
           <div className="market-actions">
             {/* Nothing is paid for a delivery the person cannot read here (`DeliveryUnread` says why). */}
-            {job.canApprove && plain && whole.result !== null && (!record?.termsAvailable || record.quote?.canPay) && (
-              <button type="button" className="market-button market-button-primary" disabled={action.busy || !complete || record === undefined}
+            {job.canApprove && plain && whole.result !== null && !paymentBlocked && (!record?.termsAvailable || record.quote?.canPay === true || checkingFiles) && (
+              <button type="button" className="market-button market-button-primary" disabled={action.busy || !complete || record === undefined || checkingFiles}
                 onClick={() => void action.run(approve)}>
                 {action.busy ? "Paying…" : approveAndPayLabel(price, rating)}
               </button>
@@ -870,7 +894,7 @@ function JobRow({ job, features, agentName, focused, onFocused, refresh, recheck
               )}
             </div>
           )}
-        </div>
+        </fieldset>
       )}
     </li>
   );
@@ -927,7 +951,8 @@ export function MarketJobs({ selectedTask, data, role, onRole, focusJobId, onFoc
   ) : (
     <ul className="market-jobs">
       {jobs.map((job) => (
-        <JobRow features={data.overview.capabilities ?? []} key={job.id} job={job} agentName={names.get(job.agentId) ?? null} walletNames={walletNames}
+        <JobRow features={data.overview.capabilities ?? []} key={job.id} job={job}
+          stale={data.jobsStale || data.staleJobIds?.has(job.id)} agentName={names.get(job.agentId) ?? null} walletNames={walletNames}
           focused={job.id === focusJobId} onFocused={onFocused} refresh={refresh} recheckJobs={data.recheckJobs} payers={payers} workAsks={data.workAsks} />
       ))}
     </ul>

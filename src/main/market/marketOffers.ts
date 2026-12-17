@@ -318,6 +318,7 @@ function words(text: string): string {
 }
 
 function dollars(amount: Money | null): string | null {
+  if (amount?.mint) return formatMoney(amount);
   return amount?.usdCents == null ? null : formatUsd(amount.usdCents);
 }
 
@@ -345,6 +346,10 @@ function centsArg(value: unknown): number | undefined {
 /** Nothing was sent: Market changed nothing. */
 function refuse(message: string): OfferToolResult {
   return { ok: false, outcome: "refused", message };
+}
+
+function alreadyAsked(what: string): OfferToolResult {
+  return refuse(`${what} was already requested. Do not ask again. If approval is needed, tell the person the card is under Waiting for you in Market. If they ask later, market_offer with action list says the outcome.`);
 }
 
 const PUBLIC = "Anyone can read its name, description and price.";
@@ -526,7 +531,7 @@ function sameFunding(before: EarnFundingQuote, after: EarnFundingQuote): boolean
     JSON.stringify(before.sellerTerms) === JSON.stringify(after.sellerTerms) &&
     JSON.stringify(before.proceeds) === JSON.stringify(after.proceeds) &&
     JSON.stringify(before.shortfall) === JSON.stringify(after.shortfall) &&
-    amounts.every(key => before[key]?.lamports === after[key]?.lamports) &&
+    amounts.every(key => before[key]?.lamports === after[key]?.lamports && before[key]?.mint === after[key]?.mint) &&
     JSON.stringify({ ...fundingOf(before), expiresAt: 0 }) === JSON.stringify({ ...fundingOf(after), expiresAt: 0 });
 }
 
@@ -534,6 +539,7 @@ function sameFunding(before: EarnFundingQuote, after: EarnFundingQuote): boolean
 function exactFundingWords(quote: EarnFundingQuote): string {
   const detail = quote.sellerFunding!;
   const exact = (amount: Money) => {
+    if (amount.mint) return formatMoney(amount);
     const digits = amount.lamports.padStart(10, "0");
     const sol = (digits.slice(0, -9) + "." + digits.slice(-9)).replace(/\.?0+$/, "");
     // In cents only, as the card says it ("$5.78", never "$5.780428": real test 4), and no SOL beside it,
@@ -580,7 +586,7 @@ function samePrice(offer: OfferView, price: Price): boolean {
 
 /** The service as a request was made against: what the agent asked about and the person sees. */
 function revisionOf(offer: OfferView | undefined, retired: boolean): string {
-  return offer === undefined ? "none" : JSON.stringify([offer.wanted, offer.summary, offer.price.lamports, retired, offer.terms, offer.deliverySecs]);
+  return offer === undefined ? "none" : JSON.stringify([offer.wanted, offer.summary, offer.price.mint, offer.price.lamports, retired, offer.terms, offer.deliverySecs]);
 }
 
 /** Whether Market shows the change a request made. */
@@ -618,7 +624,7 @@ function offerLine(offer: OfferView, retired: boolean): OfferLine {
     : leaving
       ? "Being taken off offer. The marketplace has not confirmed it yet, so it may still be hired for a little while."
       : offer.statusText;
-  return { id: offer.id, name: offer.name, description: offer.summary, price: formatMoney(offer.price), price_lamports: offer.price.lamports,
+  return { id: offer.id, name: offer.name, description: offer.summary, price: formatMoney(offer.price), ...(offer.price.mint ? {price_mint:offer.price.mint, price_units:offer.price.units} : {price_lamports:offer.price.lamports}),
     delivery_seconds: offer.deliverySecs, terms: offer.terms, proceeds: offer.proceeds, status, status_text: text };
 }
 
@@ -1352,6 +1358,7 @@ export class MarketOffers implements MarketOffersApi {
       message: "Market confirmed funding of " + funded + ". " + offer.statusText +
         " Resume service " + receipt.offerId + " in Market to review a new quote for that listing." };
     if (!offer || !receipt.listing || !receipt.listingSignature || receipt.listing !== offer.listing ||
+        (receipt.priceMint ?? null) !== (offer.price.mint ?? null) || (receipt.priceMint && receipt.priceDecimals !== offer.price.decimals) ||
         receipt.priceLamports !== offer.price.lamports || !offer.listed || offer.status !== "live" ||
         !visible(intent, { ...agent, earn: { ...agent.earn, offers: [offer] } }))
       return unknownResult("Market confirmed funding of " + funded + ". Check this service in Market for its publication status.");
@@ -1451,6 +1458,7 @@ export class MarketOffers implements MarketOffersApi {
 
     if (action === "pause" || action === "retire") {
       const current = offer!;
+    if (current.price.mint) return refuse("Edit or resume a USDC service in Market so you can check its price and deposits.");
       const isRetired = retired.has(current.id);
       // Off offer only once the marketplace says so: asked off offer and not yet confirmed is still pending.
       const confirmedOff = !current.wanted && current.status === "paused";
@@ -1492,7 +1500,7 @@ export class MarketOffers implements MarketOffersApi {
         return refuse(`${agent.name} already has a service called ${existing.name} (id ${existing.id}). Use change or resume with that id.`);
       }
       if ([...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind === "create" && ask.intent.name.toLowerCase() === same)) {
-        return refuse(`Putting ${name} on offer already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+        return alreadyAsked(`Putting ${name} on offer`);
       }
       if (agent.earn.offers.filter((entry) => entry.wanted).length + drafts.length >= MAX_OFFERS) {
         return refuse(`An agent can offer up to ${MAX_OFFERS} services. Retire one first.`);
@@ -1501,6 +1509,7 @@ export class MarketOffers implements MarketOffersApi {
     }
 
     const current = offer!;
+    if (current.price.mint) return refuse("Edit or resume a USDC service in Market so you can check its price and deposits.");
     if (retired.has(current.id)) return refuse("It was retired. Only the user can offer it again, in Market.");
     if (action === "change" && !current.wanted) {
       return refuse("It is off offer. Use resume to put it back, with a new description or price if you like.");
@@ -1580,7 +1589,7 @@ export class MarketOffers implements MarketOffersApi {
     if (!go.canGoLive && !go.setup) return refuse(`It cannot go on offer yet. ${go.note ?? ""}`.trim());
     if (agent.earn.retired) return refuse(`${agent.name} stopped earning for good, so it cannot offer services.`);
     if ([...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind === "create" && ask.intent.draftId === draft.id)) {
-      return refuse(`Putting ${draft.name} on offer already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+      return alreadyAsked(`Putting ${draft.name} on offer`);
     }
     const description = textArg(args.description, "description", OFFER_DESCRIPTION_MAX);
     const priceCents = centsArg(args.price_usd);
@@ -1604,7 +1613,7 @@ export class MarketOffers implements MarketOffersApi {
       ...pending.filter(ask => ask.view.progress).map(ask => `${ask.view.name}: ${ask.view.progress}`),
       !agent.earn.enabled && !agent.earn.retired ? `Market will ask to turn on Earns for ${agent.name} when offering a service.` : null,
       ...[...this.#outcomes.values()].filter(entry => entry.agentId === agent.id && entry.network === context.network).slice(-3).map(entry => `${entry.title}: ${entry.body}`),
-      waiting.length > 0 ? `${waiting.length === 1 ? "One change waits" : `${waiting.length} changes wait`} for the user's yes on their cards in this chat.` : null,
+      waiting.length > 0 ? `${waiting.length === 1 ? "One change waits" : `${waiting.length} changes wait`} for approval under Waiting for you in Market.` : null,
       unknown > 0 ? `Market has not yet shown what became of ${unknown === 1 ? "one change" : `${unknown} changes`} sent for it.` : null,
     ].filter((note): note is string => typeof note === "string" && note.length > 0);
     return {
@@ -1647,7 +1656,7 @@ export class MarketOffers implements MarketOffersApi {
     if (!context.stillAllowed()) return refuse(STOPPED);
     const offerId = intent.kind === "create" ? null : intent.offerId;
     if (offerId !== null && [...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind !== "create" && ask.intent.offerId === offerId)) {
-      return refuse(`A change to ${service.name} already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+      return alreadyAsked(`A change to ${service.name}`);
     }
     // A change that may move money is asked with the wallet's own figures, or not at all.
     const publish = kind === "new" || kind === "back";
@@ -1663,11 +1672,11 @@ export class MarketOffers implements MarketOffersApi {
       // That read took a moment: the call may have been stopped, or the same change asked for, meanwhile.
       if (!context.stillAllowed()) return refuse(STOPPED);
       if (offerId !== null && [...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind !== "create" && ask.intent.offerId === offerId)) {
-        return refuse(`A change to ${service.name} already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+        return alreadyAsked(`A change to ${service.name}`);
       }
       if (intent.kind === "create" && [...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind === "create" &&
         (ask.intent.name.toLowerCase() === intent.name.toLowerCase() || (intent.draftId !== null && ask.intent.draftId === intent.draftId)))) {
-        return refuse(`Putting ${intent.name} on offer already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+        return alreadyAsked(`Putting ${intent.name} on offer`);
       }
     }
     const charged = service.charged;
@@ -1752,8 +1761,8 @@ export class MarketOffers implements MarketOffersApi {
       ok: true,
       outcome: "waiting",
       // Said so that it stays true once the person answers (rt14-a bug 2, rt14-c bug 1): no turn of the agent's runs then.
-      message: ask.view.progress ? `${ask.view.progress} The card in this chat shows each step. If the user asks later, market_offer with action list says the outcome: Live, or what went wrong.` :
-        `Asked the user to ${ASKED[ask.view.kind]}, on its card in this chat (also in Market). The card shows what happens when they answer; nothing is sent before their yes.${cost}${moves} The outcome is not known in this turn: do not tell the user it is or is not on offer. If they ask later, market_offer with action list says it: Live, their no, or what went wrong. ${WHILE_A_CARD_WAITS} ${PERSON_WORDS}`,
+      message: ask.view.progress ? `${ask.view.progress} If the user asks later, market_offer with action list says the outcome: Live, or what went wrong.` :
+        `Asked the user to ${ASKED[ask.view.kind]}. They can review the card under Waiting for you in Market. Nothing is sent before their yes.${cost}${moves} The outcome is not known in this turn: do not tell the user it is or is not on offer. If they ask later, market_offer with action list says it: Live, their no, or what went wrong. ${WHILE_A_CARD_WAITS} ${PERSON_WORDS}`,
     };
   }
 

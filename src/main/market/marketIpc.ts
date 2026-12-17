@@ -22,10 +22,11 @@ import { marketSecretExists } from "./marketSecrets.js";
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { quarantine } from "../displayArtifactFile.js";
 import type { WalletMethod } from "../../vendor/agenc-wallet/protocol.js";
+import { isTransferRequest } from "../../vendor/agenc-wallet/money-operations.js";
 import type { MarketEarnQuoteRequest, MarketEarnsNotBack } from "../../shared/market.js";
 import type {
   MarketBackupPickResult,
@@ -139,6 +140,12 @@ export async function panelCall(
   method: WalletMethod,
   params: unknown,
 ): Promise<MarketCallResult> {
+  if (method === "wallet.transferQuote" && !isTransferRequest(params)) {
+    return { ok: false, error: { code: "BAD_REQUEST", message: "Check the currency, amount and recipient." } };
+  }
+  if (method === "wallet.confirmTransfer" && !z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }).strict().safeParse(params).success) {
+    return { ok: false, error: { code: "BAD_REQUEST", message: "Review a new transfer quote." } };
+  }
   if (method === "earn.quote") {
     const answer = await host.earnQuote(params as MarketEarnQuoteRequest);
     return answer.ok ? { ok: true, result: answer.quote } : answer;
@@ -176,7 +183,11 @@ export function practiceConversation(answer: MarketCallResult): MarketCallResult
   return { ok: false, error: { ...answer.error, message: PRACTICE_NO_CONVERSATION } };
 }
 
-export function registerMarketIpc(host: MarketHost, isTrustedShellDocument: TrustedConnectionsSender) {
+const warningsOffFile = () => join(app.getPath("userData"), "market-review-warnings-off");
+export const reviewWarningsEnabled = () => !existsSync(warningsOffFile());
+
+export function registerMarketIpc(host: MarketHost, isTrustedShellDocument: TrustedConnectionsSender,
+  showSubmits?: (ids: string[]) => void, onWarningsChanged?: () => void) {
   const guard = (event: IpcMainInvokeEvent): void => {
     const sender = event.sender;
     if (
@@ -247,6 +258,13 @@ export function registerMarketIpc(host: MarketHost, isTrustedShellDocument: Trus
     "agenc:market:call",
     async (event, method: unknown, params: unknown): Promise<MarketCallResult> => {
       guard(event);
+      // Only visibility, never a request to decide or a renderer-supplied job to quote.
+      if (method === "work.visibleSubmits") {
+        const ids = z.array(z.string().min(1).max(200)).max(48).safeParse(params);
+        if (!ids.success) return { ok: false, error: { code: "BAD_REQUEST", message: "Invalid card list." } };
+        showSubmits?.(ids.data);
+        return { ok: true, result: null };
+      }
       if (method==="business.resume") {
         const restoredAt=(params as {restoredAt?:number})?.restoredAt;
         if (!Number.isSafeInteger(restoredAt) || !restoredAt || host.callScope()!=="mainnet")
@@ -389,6 +407,21 @@ export function registerMarketIpc(host: MarketHost, isTrustedShellDocument: Trus
     } catch {
       return { ok: false, message: CONNECTION_WORDS.notRemoved };
     }
+  });
+
+  ipcMain.handle("agenc:market:reviewWarnings:get", (event) => {
+    guard(event);
+    return reviewWarningsEnabled();
+  });
+  ipcMain.handle("agenc:market:reviewWarnings:set", async (event, on: unknown) => {
+    guard(event);
+    if (typeof on !== "boolean") throw new TypeError("Expected a switch value");
+    const file = warningsOffFile();
+    if (on === reviewWarningsEnabled()) return on;
+    if (on) await rm(file, { force: true });
+    else await writeFile(file, "off", { flag: "wx", mode: 0o600 });
+    onWarningsChanged?.();
+    return reviewWarningsEnabled();
   });
 
   // Settings > Market: shared reads. Whether prices, task lists and open-job checks come from AgenC's
