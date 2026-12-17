@@ -74,7 +74,7 @@ const EXPECTED: readonly WalletMethod[] = [
   "connections.invite", "connections.list", "connections.revoke", "connections.handoff",
 ];
 
-function panel(trusted = true) {
+function panel(trusted = true, showSubmits?: (ids: string[]) => void) {
   handlers.clear();
   const calls: Array<[string, unknown]> = [];
   const host = {
@@ -83,7 +83,7 @@ function panel(trusted = true) {
       return { ok: true, result: { job: { id: "earn_agent_1_Task" } } };
     },
   } as unknown as MarketHost;
-  registerMarketIpc(host, () => trusted);
+  registerMarketIpc(host, () => trusted, showSubmits);
   const mainFrame = {};
   const event = { sender: { isDestroyed: () => false, mainFrame }, senderFrame: mainFrame } as unknown as IpcMainInvokeEvent;
   const call = handlers.get("agenc:market:call")!;
@@ -91,6 +91,17 @@ function panel(trusted = true) {
 }
 
 describe("the Market panel's requests", () => {
+  it("only reports visible Submit ids from the trusted window, without calling the wallet", async () => {
+    const show = vi.fn();
+    await expect(panel(false, show).ask("work.visibleSubmits", ["work_1"])).rejects.toThrow("MARKET_UNTRUSTED");
+    const { ask, calls } = panel(true, show);
+    expect(await ask("work.visibleSubmits", [{ id: "work_1", approve: true }])).toMatchObject({ ok: false });
+    expect(show).not.toHaveBeenCalled();
+    expect(await ask("work.visibleSubmits", ["work_1"])).toMatchObject({ ok: true });
+    expect(show).toHaveBeenCalledWith(["work_1"]);
+    expect(calls).toEqual([]);
+  });
+
   it("loads the bundled shell when packaged and allows only its exact document to call Market", async () => {
     const bundled = resolve("AgenC Desktop", "resources/app.asar/out/renderer/index.html");
     const dev = "http://localhost:5173";
@@ -187,6 +198,29 @@ describe("the Market panel's requests", () => {
       expect(await call(event, "jobs.delivery", { jobId: "job_1", entryId })).toMatchObject({ ok: true, result: { result: { text } } });
     }
     expect(await call(event, "jobs.delivery", { jobId: "job_1", entryId: "invalid" })).toMatchObject({ ok: false });
+  });
+
+  it("passes only explicit asset and destination pairs to the wallet", async () => {
+    const { calls, ask } = panel();
+    const to = "11111111111111111111111111111112";
+    const give = { kind: "fund", agentId: "agent_1", asset: "USDC", amount: { units: "28410000" } };
+    const send = { kind: "withdraw", to, asset: "USDC", amount: { units: "1" } };
+    for (const bad of [null, {}, { ...give, asset: "EUR" }, { ...give, asset: undefined },
+      { ...give, asset: "SOL" }, { ...give, amount: { usdCents: 500 } }, { ...give, amount: "all" },
+      { ...give, amount: { lamports: "500" } }, { ...send, amount: { units: "1", usdCents: 1 } },
+      { ...give, amount: { units: "1", decimals: 9 } }, { ...give, to }, { ...send, to: "invalid" },
+      { ...send, kind: "fund" }, { ...send, asset: "SOL", amount: { usdCents: -1 } },
+      ...[1, "", "0", "01", " 1", "-1", "1.5", "1e2", "18446744073709551616"].map(units => ({ ...give, amount: { units } }))]) {
+      await expect(ask("wallet.transferQuote", bad)).resolves.toMatchObject({ ok: false, error: { code: "BAD_REQUEST" } });
+    }
+    await expect(ask("wallet.confirmTransfer", { ...give, id: "q" })).resolves.toMatchObject({ ok: false });
+    expect(calls).toEqual([]);
+    const requests = [give, { ...give, kind: "reclaim" }, send,
+      { ...send, asset: "SOL", amount: "all" }, { ...give, asset: "SOL", amount: { usdCents: 500 } },
+      { ...give, asset: "SOL", amount: { lamports: "5000" } }];
+    for (const request of requests) await expect(ask("wallet.transferQuote", request)).resolves.toMatchObject({ ok: true });
+    await expect(ask("wallet.confirmTransfer", { id: "q" })).resolves.toMatchObject({ ok: true });
+    expect(calls).toEqual([...requests.map(r => ["wallet.transferQuote", r]), ["wallet.confirmTransfer", { id: "q" }]]);
   });
 
   it("hand a dispute to the wallet as the owner, with the job it names", async () => {

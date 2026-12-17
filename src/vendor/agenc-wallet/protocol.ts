@@ -17,9 +17,12 @@ import type {
   JobView,
   JobResult,
   Money,
+  TokenInput,
   WalletOverview,
 } from "./types.js";
 
+export type { TokenInput } from "./types.js";
+export type PriceInput = AmountInput | TokenInput;
 /** An amount a caller names either in US cents or in lamports. */
 export type AmountInput = { usdCents: number } | { lamports: string };
 
@@ -33,25 +36,32 @@ export interface SellerOfferInput {
   setupId?: string;
   name: string;
   summary: string;
-  price: AmountInput;
+  price: PriceInput;
   terms?: Partial<import("./seller-terms.js").SellerTerms>;
   deliverySecs?: number;
 }
 
 export type ServiceOfferInput = SellerOfferInput;
 
+/** Automatic room-result reads wait out the wallet's RPC pause, including Retry-After. */
+interface WorkWatch { workWatch?: true }
+
 export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods {
   "work.list": {
-    params: { agentId: string; offset?: number; task?: string };
+    params: WorkWatch & { agentId: string; offset?: number; task?: string; resultWatch?: boolean };
     /** shortOfMoney: open jobs this page left out only because the agent's own money cannot pay the claim deposit and rent; needs is the least more money that takes one of them, and add that amount in dollars rounded up to a cent. */
     /** next names a page of one listing; pass it back as offset. relisted: that listing was gone, so these jobs are page 1 of a new listing and replace every job read before. */
-    result: { eligibility?:{task:string;code:string;message:string;retryable:boolean}; relisted?: true; shortOfMoney?: { jobs: number; needs: import("./types.js").Money; add: string }; jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
+    result: { eligibility?:{task:string;code:string;message:string;retryable:boolean}; relisted?: true;
+      shortOfMoney?: { jobs: number; needs: Money; add: string };
+      /** Least additional USDC needed for one excluded deposit. SOL costs are separate. */
+      shortOfUsdc?: { jobs: number; add: string };
+      jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
   };
   "work.quote": {
-    params: { agentId: string; task: string; action: import("./types.js").WorkAction };
+    params: WorkWatch & { agentId: string; task: string; action: import("./types.js").WorkAction };
     result: import("./types.js").WorkerQuote;
   };
-  "work.pending": { params: Record<string, never>; result: import("./types.js").WorkerQuote[] };
+  "work.pending": { params: WorkWatch; result: import("./types.js").WorkerQuote[] };
   "work.decide": { params: { id: string; approve: boolean }; result: { approved: boolean } };
   "work.choose": { params: { agentId: string; manual: boolean }; result: { manual: boolean } };
   /**
@@ -61,7 +71,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * Clients may ignore capabilities they do not recognize.
    */
   /** `fresh` reads balances again now; without it a read up to 60 s old may be shown. */
-  overview: { params: { fresh?: boolean }; result: WalletOverview };
+  overview: { params: WorkWatch & { fresh?: boolean }; result: WalletOverview };
 
   /**
    * Owner only. How fast housekeeping may poll, as AgenC's server asks (Desktop reads that policy with
@@ -135,6 +145,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       /** Refuse if the service costs more than this. */
       maxPriceCents?: number;
       expectedPriceLamports?: string;
+      expectedMint?: string | null;
       expectedSpecHash?: string;
       /** Existing panel guard when the explicit buyer ceiling is higher than the displayed-price limit. */
       displayedLimitCents?: number;
@@ -166,7 +177,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       /** Required file names and whether a text-only delivery is accepted. Default: text allowed, no required files. */
       outputs?: import("./job-exchange.js").OutputAgreement;
       /** What whoever does it is paid. */
-      reward: AmountInput;
+      reward: PriceInput;
       /** Days to deliver in, 1 to 30. Default 7. Nobody can take it after that. */
       deadlineDays?: number;
       minReputation?: number;
@@ -192,7 +203,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       privateCommitment?:string;
       /** Required file names and whether a text-only delivery is accepted. Default: text allowed, no required files. */
       outputs?: import("./job-exchange.js").OutputAgreement;
-      reward: AmountInput;
+      reward: PriceInput;
       deadlineDays?: number;
       minReputation?: number;
       /** Nonzero unsigned 64-bit mask, encoded as decimal text. */
@@ -412,7 +423,7 @@ export interface RpcRequest {
 
 export type RpcResponse =
   | { id: number; ok: true; result: unknown }
-  | { id: number; ok: false; error: { code: string; message: string; retryable?: boolean } };
+  | { id: number; ok: false; error: { code: string; message: string; retryable?: boolean; retryAt?: number } };
 
 export interface RpcHello {
   hello: 1;
