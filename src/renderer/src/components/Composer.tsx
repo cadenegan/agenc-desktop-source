@@ -2,10 +2,12 @@
  * Message composer: the double white card from the Figma design. Left:
  * model and permission chips (defaults for new sessions, with an
  * apply-via-fork shortcut). Right: model controls and send/stop.
- * Enter sends, Shift+Enter inserts a newline.
+ * Enter sends by default. The Shortcuts setting can require Ctrl/Cmd+Enter.
  */
 
 import { isWindowVisible, onWindowVisibility } from "../windowVisibility.js";
+import { ModifiedSend, sendsMessage } from "../sendShortcut.js";
+import { recalledMessage, type Recall } from "../sentHistory.js";
 import { useTypeToComposer } from "../typeToComposer.js";
 import type { LocalModelDetail } from "../../../shared/types.js";
 import { cachedLiveModels, LIVE_MODEL_FRESH_MS, liveModelKey, storeLiveModels } from "../liveModelCache.js";
@@ -42,6 +44,7 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useContext,
   useRef,
   useState,
   useSyncExternalStore,
@@ -547,6 +550,7 @@ export function Composer({
   draftKey,
   projectCwd,
   projectSessionId,
+  sentMessages,
   onDraftChange,
   onFocus,
   draftTransfer,
@@ -580,6 +584,7 @@ export function Composer({
   /** Discovery is scoped to this chat, or to the welcome workspace. */
   readonly projectCwd?: string;
   readonly projectSessionId?: string;
+  readonly sentMessages?: () => readonly string[];
   /** Keep browser drafts scoped to their session while switching chats. */
   readonly draftKey?: string;
   /** Publish committed owned input before its welcome composer can unmount. */
@@ -657,7 +662,10 @@ export function Composer({
   const [localValue, setLocalValue] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const value = draftKey === undefined ? localValue : drafts[draftKey] ?? "";
+  const recall = useRef<Recall | null>(null);
+  useEffect(() => { recall.current = null; }, [projectSessionId, draftKey]);
   const setValue = (update: string | ((current: string) => string)): void => {
+    recall.current = null;
     if (draftKey === undefined) setLocalValue(update);
     else setDrafts(current => ({ ...current, [draftKey]: typeof update === "function" ? update(current[draftKey] ?? "") : update }));
   };
@@ -1759,6 +1767,7 @@ export function Composer({
     }
   };
 
+  const modifiedSend = useContext(ModifiedSend);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (parity && menuOpen && event.key === "Escape") {
@@ -1779,8 +1788,12 @@ export function Composer({
       if ((event.key === "Enter" && (!parity || !event.shiftKey)) || event.key === "Tab") {
         event.preventDefault();
         const item = mentionMatches[activeMentionIndex] ?? mentionMatches[0];
-        // An agent's command typed whole runs on Enter, as in its own CLI; Tab still completes it.
-        if (agentSlashMenu && event.key === "Enter" && item?.slug === mention.query) { setMention(null); send(); return; }
+        // A whole command runs only on the configured send shortcut. Plain Enter otherwise completes it.
+        if (agentSlashMenu && item?.slug === mention.query && sendsMessage(event, modifiedSend, window.agenc.platform)) {
+          setMention(null);
+          send();
+          return;
+        }
         if (item !== undefined) applyMention(item);
         return;
       }
@@ -1790,7 +1803,18 @@ export function Composer({
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if ((event.key === "ArrowUp" || event.key === "ArrowDown") && sentMessages && !menuOpen && !mention
+      && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey
+      && !attachments.length && !pendingAttachments) {
+      const next = recalledMessage(event.key, value, recall.current, sentMessages);
+      if (next) {
+        event.preventDefault();
+        setValue(next.messages[next.index] ?? "");
+        recall.current = next.index < next.messages.length ? next : null;
+      }
+      return;
+    }
+    if (sendsMessage(event, modifiedSend, window.agenc.platform)) {
       event.preventDefault();
       send();
     }
