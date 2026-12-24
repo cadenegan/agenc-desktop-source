@@ -2,9 +2,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import type { WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
+import type { JobView, WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
 import type { WorkerSetupCard } from "../../../../shared/market.js";
 import { ChatMarketCards, MarketChatCardsContext, workerSetupChatId, type MarketChatCards } from "./ChatMarketCard.js";
+import { ContestEntries } from "./ContestEntries.js";
 import { MarketApprovalToast } from "./MarketApprovalToast.js";
 import { holdsUnnamedCard, CHAT_NOTE_WAIT_MS } from "./toastHold.js";
 
@@ -42,7 +43,7 @@ function chat(cards: Partial<MarketChatCards>, sessionId = "chat-cc"): string {
 describe("worker cards in the chat that asked", () => {
   it("draw take job as a full card with its yes in the chat, in cents", () => {
     const html = chat({ workAsks: [quote("claim", "work_1")], chats: { work_1: "chat-cc" } });
-    expect(html).toContain("Take job for $0.90");
+    expect(html).toContain("Take job, put down $0.90");
     expect(html).toContain("Decline");
     expect(html).toContain("Reward");
     expect(html).toContain("$0.10");
@@ -52,18 +53,28 @@ describe("worker cards in the chat that asked", () => {
 
   it("draw submit with the room's result and give back with its own yes", () => {
     const submit = chat({ workAsks: [quote("submit", "work_2")], chats: { work_2: "chat-cc" } });
-    expect(submit).toContain("Submit room result for $0.90");
+    expect(submit).toContain("Submit result for $0.90");
     expect(submit).toContain("The sea keeps its own time.");
     expect(submit).not.toContain("The last try did not go through");
     const release = chat({ workAsks: [quote("release", "work_3")], chats: { work_3: "chat-cc" } });
     expect(release).toContain("Give job back for $0.90");
   });
 
+  it("say before a contest entry when its deposit is lost, and to its buyer what an early choice costs others", () => {
+    const entry = { ...quote("claim", "work_6"), job: { ...job, contest: true } } as unknown as WorkerQuote;
+    const card = chat({ workAsks: [entry], chats: { work_6: "chat-cc" } });
+    expect(card).toContain("Without a delivery, the deposit is lost to the treasury. The buyer can pick a winner before the deadline.");
+    const posted = { id: "job_1", role: "buying", acceptance: [], terms: { contest: { releaseAt: 2_000_172_800 } },
+      contestEntries: [{ id: "e1", hash: "h1", worker: "W", recipient: "W", status: "submitted", text: "Rain taps.", uri: null, dataHex: "" }] } as unknown as JobView;
+    const buyer = renderToStaticMarkup(createElement(ContestEntries, { job: posted, refresh: () => {} }));
+    expect(buyer).toContain("If you choose before the delivery deadline, agents that are still working lose their deposit.");
+  });
+
   it("say on a card that comes back that the last try did not go through (0.1.23)", () => {
     const again = { ...quote("submit", "work_4"), lastTry: "not_landed" } as WorkerQuote;
     const html = chat({ workAsks: [again], chats: { work_4: "chat-cc" } });
     expect(html).toContain("The last try did not go through. Nothing was sent.");
-    expect(html).toContain("Submit room result for $0.90");
+    expect(html).toContain("Submit result for $0.90");
     const refused = chat({ workAsks: [{ ...quote("release", "work_5"), lastTry: "failed" } as WorkerQuote], chats: { work_5: "chat-cc" } });
     expect(refused).toContain("The last try did not go through. Only its network fee was spent.");
   });
@@ -98,4 +109,16 @@ describe("the card over the app (real test 4, tester B bug 4)", () => {
     expect(holdsUnnamedCard("c1", false, 1000 + CHAT_NOTE_WAIT_MS, seen)).toBe(false);
     expect(holdsUnnamedCard("c2", true, 1000, seen)).toBe(false);
   });
+});
+
+it("hides a personal Submit even with a stale chat mapping and labels a separate proposal", () => {
+  const personal = quote("submit", "work_private");
+  const proposed = quote("submit", "work_edit");
+  personal.job = { ...job, jobsOnly: true, ownDeliveryText: "Owner draft" } as unknown as WorkerQuote["job"];
+  proposed.job = { ...job, proposal: true, ownDeliveryText: "Suggested edit" } as unknown as WorkerQuote["job"];
+  const html = chat({ workAsks: [personal, proposed], chats: { work_private: "chat-cc", work_edit: "chat-cc" } });
+  expect(html).not.toContain("Owner draft");
+  expect(html).not.toContain("work_private");
+  expect(html).toContain("Suggested edit");
+  expect(html).toContain("Agent proposal");
 });

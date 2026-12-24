@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ApprovalText } from "../approvalText.js";
 import type { ExchangeReceipt, PrivateFileView, RecipientGrantPreview } from "../../../../vendor/agenc-wallet/job-exchange.js";
 
 export interface PrivateInputsProps {
@@ -11,7 +12,7 @@ export interface PrivateInputsProps {
   receipt?: ExchangeReceipt;
   grant?: { preview: RecipientGrantPreview; release: (preview: RecipientGrantPreview) => Promise<void> };
   /** The chosen files changed: whatever was approved before is no longer what this card lists. */
-  onSelection?: () => void;
+  onSelection?: (selected: boolean) => void;
   /** The Post form (no seller yet), not a hire: says so when files cannot go. */
   posting?: boolean;
 }
@@ -23,8 +24,8 @@ export interface PrivateInputsProps {
  */
 export function privateFilesElsewhere(posting: boolean): string {
   return posting
-    ? "Private files cannot go with a posted request. Put what the job needs in the request instead."
-    : "Private files go only to your own agents' services that this computer has checked. Put what the job needs in the request instead.";
+    ? "Private files cannot go with a posted request. Write what the job needs into the request."
+    : "You cannot send private files to this service. Write what the job needs into the request.";
 }
 
 export function PrivateInputs({ brief, criteria, recipient, processing, supported, onApprove, receipt, grant, onSelection, posting = false }: PrivateInputsProps) {
@@ -51,7 +52,7 @@ export function PrivateInputs({ brief, criteria, recipient, processing, supporte
   if (!supported && !grant) return <p className="market-muted" aria-label="Job inputs">{privateFilesElsewhere(posting)}</p>;
   return <section className="market-card" aria-label="Job inputs">
     <h4>Public brief</h4>
-    <p>Anyone can read this brief and its acceptance criteria.</p><blockquote className="market-request">{brief}</blockquote>
+    <p>Anyone can read this brief and its acceptance criteria.</p><ApprovalText prose className="market-request" text={brief} />
     {criteria.length > 0 && <ul>{criteria.map((c, i) => <li key={i}>{c}</li>)}</ul>}
     <h4>Private files</h4>
     <p>Recipient: {recipient ?? "Choose the worker after a confirmed claim."}</p>
@@ -60,7 +61,7 @@ export function PrivateInputs({ brief, criteria, recipient, processing, supporte
     <label>Add private files <input aria-label="Add private files" type="file" multiple disabled={!supported || pending}
       onChange={e => {
         const selected = Array.from(e.currentTarget.files ?? []);
-        onSelection?.();
+        onSelection?.(selected.length > 0);
         if (selected.length > 8 || selected.some(f => f.size < 1 || f.size > 262144 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(f.name) ||
           f.name.includes("..")) || new Set(selected.map(f => f.name.toLowerCase())).size !== selected.length) {
           setFiles([]); setStatus("Choose up to eight files with distinct plain names, each up to 256 KB."); return;
@@ -72,7 +73,7 @@ export function PrivateInputs({ brief, criteria, recipient, processing, supporte
     </>}
     {grant && !receipt && <section aria-label="Release private files">
       <h4>Release to this room</h4>
-      <p className="market-delivery-address">Worker wallet · {grant.preview.parties.authority}</p>
+      <p className="market-delivery-address">Worker's address · {grant.preview.parties.authority}</p>
       <p className="market-delivery-address">Claim · {grant.preview.parties.claim} · generation {grant.preview.parties.generation}</p>
       <p className="market-delivery-address">Room · {grant.preview.parties.room}</p>
       <details>

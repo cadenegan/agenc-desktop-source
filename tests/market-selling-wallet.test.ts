@@ -283,7 +283,7 @@ describe("paid job receipts", () => {
     expect(preview).toContain("OperatorAddress");
     expect(preview).toContain("Operator receives (0.01%) 0 SOL");
     expect(preview).toContain("Seller keeps after fees, estimated 0.00000855 SOL");
-    expect(preview).not.toContain("If the operator cannot receive the fee");
+    expect(preview).not.toContain("If the operator cannot be paid");
     const paid = job({ status: "paid", operatorPayment: {
       address: "OperatorAddress", paid: amount("0"), forfeited: amount("0"), sellerNet: amount("8550"),
     } });
@@ -311,6 +311,15 @@ describe("paid job receipts", () => {
 });
 
 describe("a job a list shortened", () => {
+  it.each(["starting", "waiting", "failed"] as const)("checks an open %s purchase even if the list has every field", async status => {
+    const row = job({ role: "buying", status, task: "posted-task", canRefund: true, previewTruncated: false });
+    const whole = { ...row, canRefund: false };
+    const calls = stubMarket({ "jobs.get": () => ({ job: whole }) });
+    expect(wholeJobOf(row, null, null).state).toBe("reading");
+    await expect(readWholeJob(row)).resolves.toBe(whole);
+    expect(calls).toEqual([["jobs.get", { jobId: row.id }]]);
+  });
+
   it("is read whole when it is opened, and a whole row is left as it is", async () => {
     const whole = job({ request: "A long request ".repeat(400), acceptance: ["One", "Two", "Three"], result: result({ uri: "https://files.example/a-long-link" }) });
     const row = { ...whole, request: "A long request A long…", acceptance: ["One"], result: result({ uri: null, textTruncated: true }), previewTruncated: true };
@@ -340,6 +349,19 @@ describe("a shortened job while it is read whole", () => {
     // A row the list did not shorten is the whole job.
     const plain = job({});
     expect(wholeJobOf(plain, null, null)).toEqual({ job: plain, state: "whole" });
+  });
+
+  it("stays whole for the rows its own read brought and for a moved refund time, and for no other change (0.1.35)", () => {
+    const at = row.updatedAt + 3_600_000;
+    const open = { ...row, role: "buying" as const, status: "waiting" as const, task: "task", canRefund: true, autoRefundAt: at };
+    // The wallet saved the job again while it read it: the answer is newer than the row it was read for.
+    const read = { key: key(open), job: { ...open, previewTruncated: false, updatedAt: open.updatedAt + 10, autoRefundAt: at + 7 } };
+    const later = (patch: Partial<JobView>): JobView => ({ ...open, updatedAt: open.updatedAt + 20, autoRefundAt: at + 7, ...patch });
+    for (const same of [later({ updatedAt: open.updatedAt + 5 }), later({ updatedAt: open.updatedAt + 10 }), later({ autoRefundAt: at + 1_900 })])
+      expect(wholeJobOf(same, read, null)).toEqual({ job: read.job, state: "whole" });
+    for (const other of [later({}), later({ autoRefundAt: at + 1_900, canRefund: false }), later({ autoRefundAt: at + 1_900, task: "other" }),
+      later({ autoRefundAt: at + 120_000 }), later({ autoRefundAt: null }), later({ updatedAt: open.updatedAt + 10, status: "starting" })])
+      expect(wholeJobOf(other, read, null)).toEqual({ job: other, state: "reading" });
   });
 
   it("shows the reading on the ticker line, and a failure with Try again", () => {

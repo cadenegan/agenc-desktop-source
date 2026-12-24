@@ -5,7 +5,7 @@
  * pass the panel's door and never be within an agent connection's reach.
  */
 import { pathToFileURL } from "node:url";
-import { dialog, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
+import { app, dialog, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from "vitest";
 const handlers = vi.hoisted(() => new Map<string, (...args: unknown[]) => unknown>());
 
 vi.mock("electron", () => ({
+  app: { getPath: vi.fn() },
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => handlers.set(channel, handler) },
   BrowserWindow: { fromWebContents: () => null },
   dialog: { showSaveDialog: vi.fn(), showOpenDialog: vi.fn() },
@@ -32,8 +33,6 @@ const EXPECTED: readonly WalletMethod[] = [
   "agents.rename",
   "agents.setPolicy",
   "agents.setBudget",
-  "agents.fund",
-  "agents.reclaim",
   "agents.retire",
   "work.list", "work.choose", "work.quote", "work.pending", "work.decide",
   "market.find",
@@ -49,6 +48,8 @@ const EXPECTED: readonly WalletMethod[] = [
   "jobs.askChanges",
   "jobs.refund",
   "jobs.dispute",
+  "jobs.turnDownQuote",
+  "jobs.acceptTurnDown",
   "jobs.rate",
   "activity.list",
   "earn.set",
@@ -64,10 +65,9 @@ const EXPECTED: readonly WalletMethod[] = [
   "jobs.contestPage", "jobs.contestReceipts", "jobs.contestQuote",
   "jobs.quoteContest",
   "jobs.decideContest",
-  "wallet.withdraw",
-  "wallet.transferQuote", "wallet.confirmTransfer", "wallet.operationOutcome", "wallet.moneyHistory",
+  "wallet.usdcCredits", "wallet.creditQuote", "wallet.transferQuote", "wallet.confirmTransfer", "wallet.operationOutcome", "wallet.moneyHistory",
   "jobs.ratingQuote", "jobs.publishReview", "jobs.contestStake", "jobs.retireRegistration", "earn.operation",
-  "jobs.inbox", "jobs.dismiss", "jobs.unreadableSetting", "work.inspect", "work.correct", "work.quoteManual",
+  "jobs.inbox", "jobs.dismiss", "jobs.unreadableSetting", "work.inspect", "work.correct", "work.quoteManual", "work.write",
   "business.status", "listings.inquiries", "listings.message", "jobs.stageInputs", "jobs.readDeliveryChunk", "jobs.exchange",
   "child.policy", "child.timeline", "child.decide",
   "wallet.pendingTransfers", "jobs.contestRegistrations", "listings.preferences", "child.refresh", "child.authorizeShare",
@@ -78,6 +78,8 @@ function panel(trusted = true) {
   handlers.clear();
   const calls: Array<[string, unknown]> = [];
   const host = {
+    dismissWork: (id: string) => { calls.push(["dismissWork", id]); return { ok: true, result: null }; },
+    newWorkPrice: async (id: string) => { calls.push(["newWorkPrice", id]); return { ok: true, result: {} }; },
     call: async (method: string, params: unknown) => {
       calls.push([method, params]);
       return { ok: true, result: { job: { id: "earn_agent_1_Task" } } };
@@ -87,10 +89,51 @@ function panel(trusted = true) {
   const mainFrame = {};
   const event = { sender: { isDestroyed: () => false, mainFrame }, senderFrame: mainFrame } as unknown as IpcMainInvokeEvent;
   const call = handlers.get("agenc:market:call")!;
-  return { calls, ask: (method: unknown, params?: unknown) => call(event, method, params) };
+  return { calls, event, ask: (method: unknown, params?: unknown) => call(event, method, params) };
 }
 
 describe("the Market panel's requests", () => {
+  it("dismisses only by id from the trusted window without forwarding a wallet method", async () => {
+    await expect(panel(false).ask("work.dismiss", { id: "work_1" })).rejects.toThrow("MARKET_UNTRUSTED");
+    const { ask, calls } = panel();
+    for (const params of [{ id: "work_1", approve: true }, { id: "job_1" }, {}])
+      expect(await ask("work.dismiss", params)).toMatchObject({ ok: false });
+    expect(await ask("work.dismiss", { id: "work_1" })).toMatchObject({ ok: true });
+    expect(calls).toEqual([["dismissWork", "work_1"]]);
+  });
+
+  it("only lets the trusted window request a new price by id, never by job or from visibility", async () => {
+    await expect(panel(false).ask("work.requote", { id: "work_1" })).rejects.toThrow("MARKET_UNTRUSTED");
+    const { ask, calls } = panel();
+    expect(await ask("work.visibleSubmits", ["work_1"])).toMatchObject({ ok: false });
+    for (const params of [{ id: "work_1", task: "t" }, { id: "work_1", approve: true }, { id: "" }, {}])
+      expect(await ask("work.requote", params)).toMatchObject({ ok: false });
+    expect(await ask("work.requote", { id: "work_1" })).toMatchObject({ ok: true });
+    expect(calls).toEqual([["newWorkPrice", "work_1"]]);
+  });
+
+  it("keeps reminders on by default and only lets the trusted shell change them", async () => {
+    const profile = await mkdtemp(join(tmpdir(), "review-settings-"));
+    vi.mocked(app.getPath).mockReturnValue(profile);
+    const get = "agenc:market:reviewWarnings:get";
+    const set = "agenc:market:reviewWarnings:set";
+    try {
+      const { event, calls } = panel();
+      expect(handlers.get(get)!(event)).toBe(true);
+      await expect(handlers.get(set)!(event, "false")).rejects.toThrow();
+      expect(await handlers.get(set)!(event, false)).toBe(false);
+      expect(calls).toEqual([]);
+      const other = panel(false);
+      await expect(handlers.get(set)!(other.event, true)).rejects.toThrow();
+      const reopened = panel();
+      expect(handlers.get(get)!(reopened.event)).toBe(false);
+      expect(await handlers.get(set)!(reopened.event, true)).toBe(true);
+    } finally {
+      vi.mocked(app.getPath).mockReset();
+      await rm(profile, { recursive: true, force: true });
+    }
+  });
+
   it("loads the bundled shell when packaged and allows only its exact document to call Market", async () => {
     const bundled = resolve("AgenC Desktop", "resources/app.asar/out/renderer/index.html");
     const dev = "http://localhost:5173";
@@ -123,8 +166,24 @@ describe("the Market panel's requests", () => {
   });
 
   it("keep the dispute out of every agent connection, so no chat or outside agent can post a bond", () => {
+    for(const method of ["jobs.turnDownQuote","jobs.acceptTurnDown"] as const){
+      expect(AGENT_METHODS).not.toContain(method);
+      expect(PANEL_METHODS.has(method)).toBe(true);
+    }
     expect(AGENT_METHODS).not.toContain("jobs.dispute");
     expect(PANEL_METHODS.has("jobs.dispute")).toBe(true);
+  });
+
+  it("move the person's money only by a quote and the yes to its id", async () => {
+    const { ask, calls } = panel();
+    const to = "A".repeat(43), amount = "all";
+    for (const [method, params] of [["wallet.withdraw", { to, amount }], ["agents.fund", { agentId: "agent_1", amount: { usdCents: 5 } }], ["agents.reclaim", { agentId: "agent_1", amount }]] as const)
+      expect(await ask(method, params), method).toMatchObject({ ok: false, error: { code: "BAD_REQUEST" } });
+    expect(calls).toEqual([]);
+    const moves = [{ kind: "withdraw", to, amount }, { kind: "fund", agentId: "agent_1", amount: { usdCents: 5 } }, { kind: "reclaim", agentId: "agent_1", amount }];
+    for (const move of moves) expect(await ask("wallet.transferQuote", move)).toMatchObject({ ok: true });
+    expect(await ask("wallet.confirmTransfer", { id: "transfer_1" })).toMatchObject({ ok: true });
+    expect(calls).toEqual([...moves.map(move => ["wallet.transferQuote", move]), ["wallet.confirmTransfer", { id: "transfer_1" }]]);
   });
 
   it("let a chat browse and ask while only the person can choose a mode or approve an action", () => {
@@ -187,6 +246,54 @@ describe("the Market panel's requests", () => {
       expect(await call(event, "jobs.delivery", { jobId: "job_1", entryId })).toMatchObject({ ok: true, result: { result: { text } } });
     }
     expect(await call(event, "jobs.delivery", { jobId: "job_1", entryId: "invalid" })).toMatchObject({ ok: false });
+  });
+
+  it("passes only a USDC credit lookup and exact credit terms from the owner panel", async () => {
+    const { calls, ask } = panel();
+    const request = { task: "A".repeat(43), recipient: "B".repeat(43), units: "300000" };
+    for (const method of ["wallet.usdcCredits", "wallet.creditQuote"] as const) {
+      expect(AGENT_METHODS).not.toContain(method);
+      expect(await ask(method, { ...request, to: request.task })).toMatchObject({ ok: false });
+    }
+    for (const patch of [{ units: 1 }, { task: "" }, { recipient: "bad" }, { units: "0" }, { units: "18446744073709551616" }])
+      expect(await ask("wallet.creditQuote", { ...request, ...patch })).toMatchObject({ ok: false });
+    expect(await ask("wallet.usdcCredits", {})).toMatchObject({ ok: true });
+    expect(await ask("wallet.creditQuote", request)).toMatchObject({ ok: true });
+    expect(calls).toEqual([["wallet.usdcCredits", {}], ["wallet.creditQuote", request]]);
+  });
+
+  it("passes only explicit asset and destination pairs to the wallet", async () => {
+    const { calls, ask } = panel();
+    const to = "11111111111111111111111111111112";
+    const give = { kind: "fund", agentId: "agent_1", asset: "USDC", amount: { units: "28410000" } };
+    const send = { kind: "withdraw", to, asset: "USDC", amount: { units: "1" } };
+    for (const bad of [null, {}, { ...give, asset: "EUR" }, { ...give, asset: undefined },
+      { ...give, asset: "SOL" }, { ...give, amount: { usdCents: 500 } }, { ...give, amount: "all" },
+      { ...give, amount: { lamports: "500" } }, { ...send, amount: { units: "1", usdCents: 1 } },
+      { ...give, amount: { units: "1", decimals: 9 } }, { ...give, to }, { ...send, to: "invalid" },
+      { ...send, kind: "fund" }, { ...send, asset: "SOL", amount: { usdCents: -1 } },
+      ...[1, "", "0", "01", " 1", "-1", "1.5", "1e2", "18446744073709551616"].map(units => ({ ...give, amount: { units } }))]) {
+      await expect(ask("wallet.transferQuote", bad)).resolves.toMatchObject({ ok: false, error: { code: "BAD_REQUEST" } });
+    }
+    await expect(ask("wallet.confirmTransfer", { ...give, id: "q" })).resolves.toMatchObject({ ok: false });
+    expect(calls).toEqual([]);
+    const requests = [give, { ...give, kind: "reclaim" }, send,
+      { ...send, asset: "SOL", amount: "all" }, { ...give, asset: "SOL", amount: { usdCents: 500 } },
+      { ...give, asset: "SOL", amount: { lamports: "5000" } }];
+    for (const request of requests) await expect(ask("wallet.transferQuote", request)).resolves.toMatchObject({ ok: true });
+    await expect(ask("wallet.confirmTransfer", { id: "q" })).resolves.toMatchObject({ ok: true });
+    expect(calls).toEqual([...requests.map(r => ["wallet.transferQuote", r]), ["wallet.confirmTransfer", { id: "q" }]]);
+  });
+
+  it("requires explicit consent and a wallet quote for the same worker job",async()=>{
+    const {calls,ask}=panel();
+    const jobId="earn_agent_1_Task", id="waive_0123456789ab";
+    for (const bad of [{jobId,id},{jobId,id,waiveDispute:false},{jobId,id:"unquoted",waiveDispute:true}])
+      await expect(ask("jobs.acceptTurnDown",bad)).resolves.toMatchObject({ok:false});
+    expect(calls).toEqual([]);
+    const decision = {jobId,id,waiveDispute:true};
+    await expect(ask("jobs.acceptTurnDown",decision)).resolves.toMatchObject({ok:true});
+    expect(calls).toEqual([["jobs.acceptTurnDown",decision]]);
   });
 
   it("hand a dispute to the wallet as the owner, with the job it names", async () => {
@@ -355,5 +462,29 @@ it("marks a delivery before replacing the selected destination", async () => {
     expect(await save()).toEqual({ ok: true, path: target });
     expect(await readFile(target, "utf8")).toBe("delivery");
     expect(mark).toHaveBeenCalledTimes(2);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it("saves a file the panel read itself in the same way, and only a kind a delivery carries", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "delivery-"));
+  const target = join(folder, "notes.txt");
+  try {
+    vi.mocked(dialog.showSaveDialog).mockReset().mockResolvedValue({ canceled: false, filePath: target });
+    const mark = vi.spyOn(markings, "quarantine").mockResolvedValue();
+    registerMarketIpc({} as unknown as MarketHost, () => true);
+    const save = (name: unknown, bytes: unknown) => handlers.get("agenc:market:file:saveRead")!(shellEvent(), name, bytes);
+    const text = new TextEncoder().encode("A quiet garden");
+    expect(await save("notes.txt", text)).toEqual({ ok: true, path: target });
+    expect(await readFile(target, "utf8")).toBe("A quiet garden");
+    expect(mark).toHaveBeenCalledOnce();
+    // The dialog asks before a file with that name is replaced, on every system.
+    expect(vi.mocked(dialog.showSaveDialog).mock.calls[0]!.at(-1)).toEqual({ title: "Save the file", defaultPath: "notes.txt", properties: ["showOverwriteConfirmation"] });
+    for (const [name, bytes] of [["../notes.txt", text], ["notes.sh", text], ["notes.desktop", text], ["chart.png", text], ["notes.txt", "text"], ["notes.txt", new Uint8Array()],
+      ["notes.txt", new Uint8Array(256 * 1024 + 1).fill(97)], [5, text]]) expect(await save(name, bytes)).toMatchObject({ ok: false, cancelled: false });
+    expect(dialog.showSaveDialog).toHaveBeenCalledOnce();
+    vi.mocked(dialog.showSaveDialog).mockResolvedValue({ canceled: true, filePath: "" });
+    expect(await save("notes.txt", text)).toEqual({ ok: false, cancelled: true });
+    registerMarketIpc({} as unknown as MarketHost, () => false);
+    await expect(save("notes.txt", text)).rejects.toThrow("MARKET_UNTRUSTED");
   } finally { await rm(folder, { recursive: true, force: true }); }
 });

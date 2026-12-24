@@ -13,12 +13,12 @@
  */
 import type { JobView, WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
 
-export const ROOM_RESULT_READY = "The room's result is ready. Submit it from Waiting for you.";
+export const ROOM_RESULT_READY = "The result is ready. Choose Review submission in Jobs.";
 
 /** The Submit card that waits for this working job, if any. */
-export function submitWaitingFor(job: Pick<JobView, "role" | "task" | "agentId">, asks: readonly WorkerQuote[] | undefined): WorkerQuote | null {
+export function submitWaitingFor(job: Pick<JobView, "role" | "task" | "agentId">, asks: readonly WorkerQuote[] | undefined, now = Date.now()): WorkerQuote | null {
   if (job.role !== "working" || job.task === null) return null;
-  return asks?.find(quote => quote.action === "submit" && quote.job.task === job.task && quote.agentId === job.agentId) ?? null;
+  return asks?.find(quote => quote.action === "submit" && !(quote.expiresAt <= now) && quote.job.task === job.task && quote.agentId === job.agentId) ?? null;
 }
 
 /**
@@ -35,7 +35,10 @@ export function resultReadyNow(job: Pick<JobView, "role" | "status" | "resultRea
 export function workingJobText(job: JobView, asks: readonly WorkerQuote[] | undefined, words: string, now = Date.now()): string {
   // A step the person said yes to waits for the network: the wallet's own words for it, never "working" or "ready".
   if (job.role === "working" && job.sending !== undefined) return words;
-  if (submitWaitingFor(job, asks) !== null || resultReadyNow(job, now)) return ROOM_RESULT_READY;
+  const waiting = submitWaitingFor(job, asks, now);
+  if (waiting?.job.proposal) return "Agent proposal in Notifications. For your saved delivery, choose Review submission in Jobs.";
+  if (waiting?.job.ownDeliveryText !== undefined) return "Your delivery is ready. Review it in Notifications.";
+  if (waiting || resultReadyNow(job, now)) return ROOM_RESULT_READY;
   // The wallet words a delivered contest for its buyer; the worker's own row says what its entry waits for.
   if (job.role === "working" && job.terms?.contest && job.status === "delivered") return "Your agent's entry is in. The buyer picks the winner.";
   return words;

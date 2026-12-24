@@ -12,15 +12,16 @@
  * job again every time the app starts, and that is not news.
  */
 
+import { missingFileWords } from "../../shared/deliveryUnread.js";
 import { jobTitle } from "../../shared/jobTitle.js";
-import type { JobAction, JobLink } from "../../vendor/agenc-wallet/business.js";
+import type { JobAction } from "../../vendor/agenc-wallet/business.js";
 import { Notification } from "electron";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { formatMoney, formatUsd } from "../../vendor/agenc-wallet/format.js";
 import type { WalletEvent, WalletMethod } from "../../vendor/agenc-wallet/protocol.js";
 import { unreadableDeliveryWords, type ApprovalView, type JobView, type WorkerQuote } from "../../vendor/agenc-wallet/types.js";
-import type { MarketCallResult, MarketOfferAsk } from "../../shared/market.js";
+import { versionWords, type MarketCallResult, type MarketNoticeLink, type MarketOfferAsk } from "../../shared/market.js";
 
 /** Small port so the policy is unit tested without Electron. */
 export interface MarketNoticePort {
@@ -43,7 +44,8 @@ export interface MarketNotifierDeps {
   /** Ask the wallet, as its owner. */
   readonly call: (method: WalletMethod, params: unknown) => Promise<MarketCallResult>;
   /** Bring the app forward on the Market view. */
-  readonly openMarket: (job?: JobLink) => void;
+  readonly openMarket: (job?: MarketNoticeLink) => void;
+  readonly reviewWarnings?: () => boolean;
   readonly readInbox?: () => Promise<readonly JobAction[]>;
   /** True while the person is looking at the app, where a hire already shows a card. */
   readonly appFocused: () => boolean;
@@ -78,6 +80,10 @@ function workedJobName(job: JobView): string {
   return job.listing !== null ? jobTitle(job.title) : "a job";
 }
 
+function lastFileWords(job: Parameters<typeof missingFileWords>[0], end: number, now: number): string {
+  return `${missingFileWords(job)} Review before you pay or turn it down. Review ends ${plainWait(end, now)}.`;
+}
+
 /** The notice a job has earned, if any, and the name it is remembered by. */
 export function jobNotice(
   job: JobView,
@@ -91,15 +97,16 @@ export function jobNotice(
     };
   }
   if (job.role === "buying" && job.status === "delivered") {
+    const version = versionWords(job);
     return {
       // A second delivery, after changes were asked for, is news again.
       id: `delivered:${job.id}:${job.result?.hash ?? ""}`,
       // A request's title is its first words, not a name.
       title: job.kind === "request" ? `Delivered: ${jobTitle(job.title)}` : `${jobTitle(job.title)} is ready`,
-      body:
-        job.autoApproveAt !== null
+      body: (version === null ? "" : `${version}. `) + ("finalMissingFile" in job && job.finalMissingFile && job.autoApproveAt !== null
+        ? lastFileWords(job, job.autoApproveAt, nowMs) : job.autoApproveAt !== null
           ? `Look at it and approve it to pay ${formatMoney(job.price)}. If nobody looks, it is paid by itself ${plainWait(job.autoApproveAt, nowMs)}.`
-          : `Look at it and approve it to pay ${formatMoney(job.price)}.`,
+          : `Look at it and approve it to pay ${formatMoney(job.price)}.`),
     };
   }
   if (job.role === "working" && job.status === "paid") {
@@ -214,6 +221,26 @@ export function offerAskNotice(ask: MarketOfferAsk): { readonly id: string; read
   return { id: `offer:${ask.id}`, title: titles[ask.kind], body: `${cost}Open AgenC to say yes or no.` };
 }
 
+/** Keep the last click until the trusted renderer has subscribed, including cold starts. */
+export function marketNoticeTarget(openWindow: () => Promise<void>, send: (job?: MarketNoticeLink) => void) {
+  let ready = false;
+  let pending: { job: MarketNoticeLink | undefined } | undefined;
+  function flush() {
+    if (!ready || !pending) return;
+    send(pending.job);
+    pending = undefined;
+  }
+  return {
+    reset() { ready = false; },
+    subscribed() { ready = true; flush(); },
+    async open(job?: MarketNoticeLink) {
+      pending = { job };
+      await openWindow();
+      flush();
+    },
+  };
+}
+
 /** Returns the function to hand every wallet event to. It never throws. */
 export function createMarketNotifier(deps: MarketNotifierDeps) {
   const now = deps.now ?? Date.now;
@@ -249,7 +276,7 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
     }
   };
 
-  const announceOnce = async (notice: { id: string; title: string; body: string; link?: JobLink }): Promise<void> => {
+  const announceOnce = async (notice: { id: string; title: string; body: string; link?: MarketNoticeLink }): Promise<void> => {
     await loaded;
     if (history.includes(notice.id)) return;
     history.push(notice.id);
@@ -263,7 +290,6 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
     if (deps.readInbox) {
       // The wallet inbox carries buyer decisions. Look up seller outcomes in
       // the readonly journal; jobs.get can advance a live payment workflow.
-      if (!jobId.startsWith("earn_")) return;
       let before: string | undefined;
       while (!job) {
         const page = await deps.call("jobs.list", {role:"working",limit:50,before});
@@ -296,33 +322,45 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
     const ask = deps.offerAsks?.().find((entry) => entry.id === approvalId);
     if (ask !== undefined) {
       if (ask.progress) await announceOnce({ id: `offer-progress:${ask.id}:${ask.progress}`, title: ask.name, body: ask.progress });
-      else await announceOnce(offerAskNotice(ask));
+      else await announceOnce({ ...offerAskNotice(ask), link: "notifications" });
       return;
     }
     if (approvalId.startsWith("work_")) {
       const answer = await deps.call("work.pending", {});
       const quote = answer.ok && (answer.result as WorkerQuote[]).find(q => q.id === approvalId);
-      if (quote) await announceOnce({ id: quote.id, title: "Your agent has a job request",
+      if (quote) await announceOnce({ id: quote.id, title: "Your agent has a job request", link: "notifications",
         body: "Open Market to review the transfers and decide whether to " +
-          ({ claim: "take the job.", submit: "send the room result.", release: quote.job.cleanup ? "close the expired claim." : "give the job back." })[quote.action] });
+          ({ claim: "take the job.", submit: "send the result.", release: quote.job.cleanup ? "close the overdue job." : "give the job back." })[quote.action] });
       return;
     }
     if (approvalId.startsWith("offer_")) return;
     const answer = await deps.call("approvals.get", { approvalId });
     if (!answer.ok) return;
     const { approval, status } = answer.result as { approval: ApprovalView; status: string };
-    if (status === "pending") await announceOnce(approvalNotice(approval));
+    if (status === "pending") await announceOnce({ ...approvalNotice(approval), link: "notifications" });
   };
 
   // One at a time, so two events about one job cannot both announce it.
   let queue: Promise<void> = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  // Read the latest state once per queued key. Remove the key as the read
+  // starts so an event during that read can request one more pass.
+  const pending = new Set<string>();
+  const enqueue = (key: string, read: () => Promise<void>, failed?: () => void) => {
+    if (disposed || pending.has(key)) return queue;
+    pending.add(key);
+    queue = queue.then(async () => {
+      pending.delete(key);
+      if (!disposed) await read();
+    }).catch(() => failed?.());
+    return queue;
+  };
   const catchUp = () => {
     if (disposed || !deps.readInbox || !deps.port) return queue;
-    queue = queue.then(async () => {
-      if (disposed) return;
+    return enqueue("inbox", async () => {
       await loaded;
+      if (disposed) return;
       const rows = await deps.readInbox!();
       if (disposed) return;
       clearTimeout(timer);
@@ -330,17 +368,76 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
       const clock = now();
       const labels = {review:"Review a delivery", dispute:"Review a dispute", refund:"Check a refund", unreadable:"A delivery can't be read"};
       const active = new Set(rows.map(row => row.id));
+      const warnings = deps.reviewWarnings?.() ?? true;
+      const reminderId = (row: JobAction) => "review-warning:" + row.jobId + ":" + row.dueAt;
       let dirty = false;
-      for (const id of announced.keys()) if (!active.has(id)) {announced.delete(id); dirty = true;}
+      for (const id of announced.keys()) {
+        // Inbox snapshots may temporarily omit a live delivery, even across restarts.
+        if (id.startsWith("review-warning:") || id.startsWith("review-unreadable:") || id.startsWith("review-file:")) {
+          const deadline = Number(id.slice(id.lastIndexOf(":") + 1));
+          if (deadline > clock) {
+            next = Math.min(next, deadline);
+            continue;
+          }
+        } else if (active.has(id)) continue;
+        announced.delete(id);
+        dirty = true;
+      }
       const notifications: (() => void)[] = [];
       for (const row of rows) {
+        const review = row.role === "buying" && (row.event === "review" || row.event === "unreadable");
+        const noticeId = review && row.event === "unreadable" && row.dueAt !== null && row.dueAt > clock
+          ? "review-unreadable:" + row.jobId + ":" + row.dueAt : row.id;
+        const seen = announced.get(noticeId) ?? announced.get(row.id) ?? -1;
+        if (review && row.dueAt !== null && row.dueAt > clock) {
+          const key = reminderId(row);
+          if ("finalMissingFile" in row && row.finalMissingFile) {
+            const fileKey = `review-file:${row.id}:${row.dueAt}`;
+            if (!announced.has(fileKey)) {
+              notifications.push(() => deps.port?.show("Missing required file", lastFileWords(row, row.dueAt!, clock), () => deps.openMarket(row)));
+              announced.set(fileKey, ranks.due);
+              dirty = true;
+            }
+            next = Math.min(next, row.dueAt);
+            continue;
+          }
+          // The previous version already sent a one-hour notice for "soon".
+          const previous = announced.get(key) ?? ((announced.get(row.id) ?? -1) >= ranks.soon ? 1 : -1);
+          const left = row.dueAt - clock;
+          const hour = 3_600_000;
+          const level = left <= hour ? 1 : left <= 12 * hour ? 0 : -1;
+          next = Math.min(next, row.dueAt - (level === -1 ? 12 : level === 0 ? 1 : 0) * hour);
+          // Catch up with only the most urgent warning. An unreadable delivery
+          // must still get its own safety notice, even with reminders disabled.
+          if (warnings && previous < level) {
+            announced.set(key, level);
+            dirty = true;
+            if (row.event !== "unreadable" || seen >= 0) {
+              const title = level === 0 ? "Delivery review reminder" : "Final hour to review a delivery";
+              const body = row.event === "unreadable" ? unreadableNoticeBody(row.dueAt, clock)
+                : "Review ends " + plainWait(row.dueAt, clock) + ". Open the job before it can pay automatically.";
+              notifications.push(() => deps.port?.show(title, body, () => deps.openMarket({jobId:row.jobId, role:row.role})));
+            }
+          }
+          if (row.event === "review" && announced.has(key)) continue;
+        }
+        // A first delivery still needs its normal notice when reminders are off.
+        // Record it as new so enabling reminders later can still warn the buyer.
+        let stage = row.stage;
+        if (review && row.dueAt !== null && stage === "soon") {
+          if (seen >= 0) continue;
+          if (row.event === "review") {
+            if (warnings || row.dueAt <= clock) continue;
+            stage = "new";
+          }
+        }
         if (row.dueAt !== null) {
           const soon = row.dueAt - 3_600_000;
           if (soon > clock) next = Math.min(next, soon);
           else if (row.dueAt > clock) next = Math.min(next, row.dueAt);
         }
-        if ((announced.get(row.id) ?? -1) >= ranks[row.stage]) continue;
-        announced.set(row.id,ranks[row.stage]);
+        if (seen >= ranks[stage]) continue;
+        announced.set(noticeId, ranks[stage]);
         dirty = true;
         const body = row.event === "unreadable"
           ? unreadableNoticeBody(row.dueAt, clock) :
@@ -353,25 +450,24 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
       if (!disposed) for (const show of notifications) show();
       if (!disposed && Number.isFinite(next)) timer = setTimeout(catchUp, Math.min(2_147_483_647, Math.max(1, next - now())));
       timer?.unref?.();
-    }).catch(() => {
+    }, () => {
       clearTimeout(timer);
       if (!disposed) {timer = setTimeout(catchUp, 60_000); timer.unref?.();}
     });
-    return queue;
   };
   const notify = (event: WalletEvent) => {
     if (disposed) return;
     if (event.type === "overview" || event.type === "job") void catchUp();
     if (deps.port === null) return;
     if ((event.type === "overview" || event.type === "approval") && deps.awaitingPublication?.()) {
-      queue = queue.then(async () => {
+      void enqueue("publication", async () => {
         if (deps.awaitingPublication?.()) await deps.call("overview", {});
-      }).catch(() => {});
+      });
     }
-    if (event.type === "job") {
-      queue = queue.then(() => onJob(event.jobId)).catch(() => {});
+    if (event.type === "job" && (!deps.readInbox || event.jobId.startsWith("earn_"))) {
+      void enqueue(`job:${event.jobId}`, () => onJob(event.jobId));
     } else if (event.type === "approval") {
-      queue = queue.then(() => onApproval(event.approvalId)).catch(() => {});
+      void enqueue(`approval:${event.approvalId}`, () => onApproval(event.approvalId));
     }
   };
   return Object.assign(notify, {catchUp, dispose() {disposed = true; clearTimeout(timer);}});

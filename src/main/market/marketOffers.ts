@@ -19,7 +19,7 @@
  * is said to those figures: when they ask more than the agent may take on its
  * own today (`requiresApproval`), the yes first approves that one quote
  * (`earn.approveFunding`), then sends the change, at the quote's price fixed
- * in SOL. A quote holds five minutes; a yes after that reads it again and asks
+ * in its original currency. A quote holds five minutes; a yes after that reads it again and asks
  * again, and nothing is ever sent on a stale quote.
  *
  * The wallet has one owner client, this process, so the order of changes is
@@ -60,13 +60,13 @@
  */
 
 import { recoverSellerPayment, type SellerPaymentReceipt } from "./sellerOperation.js";
-import { exactPrice, sellerArgs, SellerInputError, toolTerms, type SellerArgs } from "./sellerToolTerms.js";
+import { exactPrice, sellerArgs, SellerInputError, storedUsdc, toolTerms, usdcPrice, type SellerArgs } from "./sellerToolTerms.js";
 import type { SellerTerms, SellerProceeds } from "../../vendor/agenc-wallet/seller-terms.js";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { WalletMethod } from "../../vendor/agenc-wallet/protocol.js";
-import { formatMoney, formatUsd } from "../../vendor/agenc-wallet/format.js";
+import type { PriceInput as Price, TokenInput, WalletMethod } from "../../vendor/agenc-wallet/protocol.js";
+import { exactAmount, formatMoney, formatUsd, parseUsdc, USDC_MINT } from "../../vendor/agenc-wallet/format.js";
 import type { AgentView, EarnFundingQuote, Money, OfferView, WalletOverview } from "../../vendor/agenc-wallet/types.js";
 import {
   completeOfferFunding,
@@ -104,6 +104,11 @@ export interface OfferToolArgs extends SellerArgs {
 /** One service as the tool reports it. Everything in it is the agent's own public words. */
 export interface OfferLine {
   readonly terms?: SellerTerms;
+  readonly currency?: "USDC" | "SOL";
+  readonly price_mint?: string;
+  readonly price_units?: string;
+  readonly price_decimals?: number;
+  readonly price_usdc?: string;
   readonly price_lamports?: string;
   readonly proceeds?: SellerProceeds;
   readonly id: string;
@@ -201,6 +206,7 @@ interface OfferDraft {
   readonly description: string;
   readonly priceCents: number | null;
   readonly lamports?: string;
+  readonly token?: TokenInput;
   readonly terms?: SellerTerms;
   readonly createdAt: number;
 }
@@ -212,7 +218,16 @@ interface OfferBook {
   retired: Record<string, string[]>;
 }
 
-type Price = { readonly usdCents: number } | { readonly lamports: string };
+function draftPrice(args: OfferToolArgs, current?: OfferDraft) {
+  const token = usdcPrice(args);
+  const lamports = exactPrice(args);
+  const priceCents = centsArg(args.price_usd);
+  if (!token && !lamports && priceCents === undefined) {
+    if (!current) throw new InputError("Give price_usdc, price_usd or price_lamports to create a service.");
+    return { token: current.token, lamports: current.lamports, priceCents: current.priceCents };
+  }
+  return { token, lamports, priceCents: priceCents ?? null };
+}
 
 /** What `earn.offer` takes. */
 interface EarnOfferParams {
@@ -318,6 +333,7 @@ function words(text: string): string {
 }
 
 function dollars(amount: Money | null): string | null {
+  if (amount?.mint) return formatMoney(amount);
   return amount?.usdCents == null ? null : formatUsd(amount.usdCents);
 }
 
@@ -347,6 +363,10 @@ function refuse(message: string): OfferToolResult {
   return { ok: false, outcome: "refused", message };
 }
 
+function alreadyAsked(what: string): OfferToolResult {
+  return refuse(`${what} was already requested. Do not ask again. If approval is needed, tell the person the card is under Waiting for you in Market. If they ask later, market_offer with action list says the outcome.`);
+}
+
 const PUBLIC = "Anyone can read its name, description and price.";
 /** A service the marketplace does not list: nobody can see or hire it yet. */
 const NOT_LISTED = "It is not on offer, so nobody can see or hire it yet.";
@@ -359,7 +379,7 @@ const UNKNOWN = "Market did not say whether this went through. Call market_offer
 /** Another change to the agent's services is still being saved: nothing more is sent until Market answered it. */
 const SAVING = "A previous change to this agent's services is still being saved, so nothing was sent. Try again in a moment, or restart Market.";
 /** The same hold, when it is a service funding whose answer was lost: only the wallet's receipt ends it, a restart does not. */
-const FUNDING_HELD = "This agent's last service funding is still being saved: the wallet has not confirmed it yet. Its services stay as they are, and nothing is paid twice. Check that Market is online, wait a minute and try again.";
+const FUNDING_HELD = "This agent's last service funding is still being saved: Market has not confirmed it yet. Its services stay as they are, and nothing is paid twice. Check that Market is online, wait a minute and try again.";
 const REUSED = "Another change in this chat already used this call's id, so nothing was sent. Make it in Market, or in a new chat.";
 const ANSWER_GONE = "This call was answered before, and its answer is no longer kept, so nothing was sent again. Call market_offer with action list to see the service as it is.";
 const NO_QUOTE = "Market could not say what this would move from the user's balance, so nothing was asked. Try again in a moment.";
@@ -418,7 +438,7 @@ function takeJobsSaid<T extends { readonly result: OfferToolResult; readonly rer
 
 /**
  * What a call of market_offer asks, as the change it makes: the words tidied
- * as Market keeps them and the price in cents. The same call written two ways
+ * as Market keeps them and each price in its own units. The same call written two ways
  * asks the same; anything else is another call.
  */
 export function offerAsk(args: OfferToolArgs): string {
@@ -426,12 +446,14 @@ export function offerAsk(args: OfferToolArgs): string {
   const tidy = (value: unknown): unknown => (typeof value === "string" ? words(value) || null : value ?? null);
   const cents = (value: unknown): unknown => (typeof value === "number" && Number.isFinite(value) ? Math.round(value * 100) : value ?? null);
   const action = args.action ?? null;
+  const fields = sellerArgs(args);
+  if (typeof args.price_usdc === "string") fields.price_usdc = parseUsdc(args.price_usdc) ?? args.price_usdc;
   switch (action) {
     case "create":
-      return askFingerprint({ tool: "market_offer", action, name: tidy(args.name), description: tidy(args.description), price: cents(args.price_usd), delivery_seconds: args.delivery_seconds, ...sellerArgs(args) });
+      return askFingerprint({ tool: "market_offer", action, name: tidy(args.name), description: tidy(args.description), price: cents(args.price_usd), delivery_seconds: args.delivery_seconds, ...fields });
     case "change":
     case "resume":
-      return askFingerprint({ tool: "market_offer", action, service: tidy(args.service), description: tidy(args.description), price: cents(args.price_usd), delivery_seconds: args.delivery_seconds, ...sellerArgs(args) });
+      return askFingerprint({ tool: "market_offer", action, service: tidy(args.service), description: tidy(args.description), price: cents(args.price_usd), delivery_seconds: args.delivery_seconds, ...fields });
     case "pause":
     case "retire":
       return askFingerprint({ tool: "market_offer", action, service: tidy(args.service) });
@@ -490,7 +512,15 @@ function validQuote(value: unknown, agentId: string): EarnFundingQuote | null {
     quote.confirmAction !== true || !isMoney(quote.offerPrice) || quote.agentId !== agentId || typeof quote.expiresAt !== "number" || typeof quote.requiresApproval !== "boolean") return null;
   for (const name of ["registration", "listings", "checks", "workingReserve", "networkReserve", "agentBalance", "requiredBalance",
     "fromMain", "transferFee", "totalFromMain", "dailyRemaining"] as const) {
-    if (!isMoney(quote[name])) return null;
+    if (!isMoney(quote[name]) || quote[name].mint != null) return null;
+  }
+  if (quote.shortfall && (!isMoney(quote.shortfall) || quote.shortfall.mint != null)) return null;
+  const detail = quote.sellerFunding;
+  if (quote.offerPrice.mint != null || detail?.usdcDeposits || detail?.usdcAvailable || detail?.usdcAccountRent) {
+    if (!tokenAmount(detail?.usdcDeposits) || detail.usdcDeposits.units === "0" ||
+      !tokenAmount(detail.usdcAvailable)) return null;
+    for (const amount of [detail.usdcAccountRent, detail.setupFees, detail.registrationRent, detail.listingRent, detail.moderationRent])
+      if (!isMoney(amount) || amount.mint != null || !/^[0-9]+$/.test(amount.lamports)) return null;
   }
   return quote as EarnFundingQuote;
 }
@@ -526,7 +556,7 @@ function sameFunding(before: EarnFundingQuote, after: EarnFundingQuote): boolean
     JSON.stringify(before.sellerTerms) === JSON.stringify(after.sellerTerms) &&
     JSON.stringify(before.proceeds) === JSON.stringify(after.proceeds) &&
     JSON.stringify(before.shortfall) === JSON.stringify(after.shortfall) &&
-    amounts.every(key => before[key]?.lamports === after[key]?.lamports) &&
+    amounts.every(key => before[key]?.lamports === after[key]?.lamports && before[key]?.mint === after[key]?.mint) &&
     JSON.stringify({ ...fundingOf(before), expiresAt: 0 }) === JSON.stringify({ ...fundingOf(after), expiresAt: 0 });
 }
 
@@ -534,6 +564,7 @@ function sameFunding(before: EarnFundingQuote, after: EarnFundingQuote): boolean
 function exactFundingWords(quote: EarnFundingQuote): string {
   const detail = quote.sellerFunding!;
   const exact = (amount: Money) => {
+    if (amount.mint) return formatMoney(amount);
     const digits = amount.lamports.padStart(10, "0");
     const sol = (digits.slice(0, -9) + "." + digits.slice(-9)).replace(/\.?0+$/, "");
     // In cents only, as the card says it ("$5.78", never "$5.780428": real test 4), and no SOL beside it,
@@ -564,23 +595,37 @@ function fundingWords(funding: MarketOfferFunding, agentName: string): string {
   return parts.join("");
 }
 
-/** A change sent at the price its quote fixed in SOL, so the rate moving in between does not change what was approved. */
+function tokenAmount(value?: Money | null): value is Money & TokenInput {
+  return value?.mint === USDC_MINT && value.decimals === 6 && value.units === value.lamports &&
+    /^(0|[1-9][0-9]{0,19})$/.test(value.lamports) && BigInt(value.lamports) <= 0xffffffffffffffffn;
+}
+
+function tokenOf(money: Money): TokenInput {
+  if (!tokenAmount(money) || money.units === "0") throw new SellerInputError("Check this service's currency and price in Market.");
+  return { mint: money.mint, decimals: money.decimals, units: money.units };
+}
+
+/** Keep the exact currency and units approved on the card. */
 function pricedBy(intent: Intent, quote: EarnFundingQuote | null): Intent {
   const fixed = quote?.offerPrice ?? null;
   if (fixed === null) return intent;
-  const price: Price = { lamports: fixed.lamports };
+  const price: Price = fixed.mint != null ? tokenOf(fixed) : { lamports: fixed.lamports };
   if (intent.kind === "create" || intent.kind === "change" || intent.kind === "resume")
     return { ...intent, price, ...(quote?.sellerTerms && { terms: quote.sellerTerms }) };
   return intent;
 }
 
 function samePrice(offer: OfferView, price: Price): boolean {
+  if ("mint" in price) return tokenAmount(offer.price) && price.mint === offer.price.mint &&
+    price.units === offer.price.units && price.decimals === offer.price.decimals;
+  if (offer.price.mint != null) return false;
   return "usdCents" in price ? offer.price.usdCents === price.usdCents : offer.price.lamports === price.lamports;
 }
 
 /** The service as a request was made against: what the agent asked about and the person sees. */
 function revisionOf(offer: OfferView | undefined, retired: boolean): string {
-  return offer === undefined ? "none" : JSON.stringify([offer.wanted, offer.summary, offer.price.lamports, retired, offer.terms, offer.deliverySecs]);
+  return offer === undefined ? "none" : JSON.stringify([offer.wanted, offer.summary, offer.price.mint, offer.price.lamports,
+    ...(offer.price.mint ? [offer.price.units, offer.price.decimals] : []), retired, offer.terms, offer.deliverySecs]);
 }
 
 /** Whether Market shows the change a request made. */
@@ -597,6 +642,12 @@ function visible(intent: Intent, agent: AgentView): boolean {
       (!intent.terms || JSON.stringify(offer.terms) === JSON.stringify(intent.terms));
   }
   return !offer.wanted;
+}
+
+function tokenLine(token: TokenInput) {
+  const price = exactAmount({ ...token, lamports: token.units, usdCents: null });
+  return { price, currency: "USDC" as const, price_mint: token.mint, price_units: token.units,
+    price_decimals: token.decimals, price_usdc: price.split(" ")[0] };
 }
 
 function offerLine(offer: OfferView, retired: boolean): OfferLine {
@@ -618,7 +669,9 @@ function offerLine(offer: OfferView, retired: boolean): OfferLine {
     : leaving
       ? "Being taken off offer. The marketplace has not confirmed it yet, so it may still be hired for a little while."
       : offer.statusText;
-  return { id: offer.id, name: offer.name, description: offer.summary, price: formatMoney(offer.price), price_lamports: offer.price.lamports,
+  return { id: offer.id, name: offer.name, description: offer.summary, ...(offer.price.mint != null
+      ? tokenLine(tokenOf(offer.price))
+      : { currency: "SOL" as const, price: formatMoney(offer.price), price_lamports: offer.price.lamports }),
     delivery_seconds: offer.deliverySecs, terms: offer.terms, proceeds: offer.proceeds, status, status_text: text };
 }
 
@@ -627,8 +680,9 @@ function draftLine(draft: OfferDraft, go: OfferGoLive): OfferLine {
     id: draft.id,
     name: draft.name,
     description: draft.description,
-    price: draft.priceCents !== null ? formatUsd(draft.priceCents) : movedWords(draft.lamports ?? "0"),
-    terms: draft.terms, price_lamports: draft.lamports,
+    ...(draft.token ? tokenLine(draft.token) : { currency: "SOL" as const, price_lamports: draft.lamports,
+      price: draft.priceCents !== null ? formatUsd(draft.priceCents) : movedWords(draft.lamports ?? "0") }),
+    terms: draft.terms,
     status: "draft",
     status_text: go.canGoLive || go.setup
       ? "A draft. Use resume to ask the user to put it on offer."
@@ -648,7 +702,8 @@ function readBook(file: string): OfferBook {
       if (!Array.isArray(list)) continue;
       book.drafts[agentId] = list.filter((draft): draft is OfferDraft =>
         typeof draft?.id === "string" && typeof draft.name === "string" && typeof draft.description === "string" &&
-        (typeof draft.priceCents === "number" && Number.isInteger(draft.priceCents) && draft.priceCents > 0 ||
+        (draft.token !== undefined ? storedUsdc(draft.token) && draft.priceCents === null && draft.lamports === undefined :
+         typeof draft.priceCents === "number" && Number.isInteger(draft.priceCents) && draft.priceCents > 0 ||
          draft.priceCents === null && typeof draft.lamports === "string" && /^[1-9][0-9]{0,18}$/.test(draft.lamports)) && typeof draft.createdAt === "number");
     }
     for (const [agentId, list] of Object.entries(parsed?.retired ?? {})) {
@@ -1119,7 +1174,7 @@ export class MarketOffers implements MarketOffersApi {
     if (ask.quote && this.#now() >= ask.quote.expiresAt - QUOTE_MARGIN_MS) {
       if (!roomPrepared) return { result: refuse(QUOTE_UNREAD), keep: true, reread: { why: "ended" } };
       // The yes was given in time and started the room setup it approved, which outlasted the quote. The
-      // wallet takes no expired quote, so the same setup at the same SOL price is quoted again. The yes
+      // wallet takes no expired quote, so the same setup at the same price and currency is quoted again. The yes
       // stands only when every figure the person approved is exactly the same, for the same agent address.
       // Anything else shows the new figures and needs a new yes, and nothing is sent. This quote is read
       // under the lock, so it waits at most a look's limit; a slower one goes on after the lock and the card
@@ -1352,6 +1407,7 @@ export class MarketOffers implements MarketOffersApi {
       message: "Market confirmed funding of " + funded + ". " + offer.statusText +
         " Resume service " + receipt.offerId + " in Market to review a new quote for that listing." };
     if (!offer || !receipt.listing || !receipt.listingSignature || receipt.listing !== offer.listing ||
+        (receipt.priceMint ?? null) !== (offer.price.mint ?? null) || (receipt.priceMint && receipt.priceDecimals !== offer.price.decimals) ||
         receipt.priceLamports !== offer.price.lamports || !offer.listed || offer.status !== "live" ||
         !visible(intent, { ...agent, earn: { ...agent.earn, offers: [offer] } }))
       return unknownResult("Market confirmed funding of " + funded + ". Check this service in Market for its publication status.");
@@ -1376,7 +1432,7 @@ export class MarketOffers implements MarketOffersApi {
     // The service that took it still runs: it may still make it.
     const current = this.#deps.instance?.()?.id;
     if (record.instance !== undefined && current !== undefined && record.instance === current) {
-      return unknownResult("Market shows no sign of this change yet, and the wallet that took it may still make it. Call market_offer with action list in a while before you ask again.");
+      return unknownResult("Market shows no sign of this change yet, and it may still be made. Call market_offer with action list in a while before you ask again.");
     }
     // Another service answers now, or no service was named and long enough went by: not known, settled.
     if ((record.instance !== undefined && current !== undefined) || this.#now() - (record.sentAt ?? record.updatedAt) >= UNKNOWN_SETTLE_MS) {
@@ -1444,7 +1500,7 @@ export class MarketOffers implements MarketOffersApi {
       if (term !== undefined && term !== period) return refuse("Give one delivery time: delivery_seconds and delivery_secs differ.");
     } else if (period !== undefined) {
       if (action !== "change" || !offer?.listed) return refuse("Set a delivery period with change on an existing listing.");
-      if (offer.deliverySecs === undefined) return refuse("Update the wallet to set a delivery period.");
+      if (offer.deliverySecs === undefined) return refuse("Update Market to set a delivery period.");
       if (!validListingPeriod(period)) return refuse("Set a delivery period from 1 second to 365 days.");
     }
     if (draft !== undefined) return this.#onDraft(context, action, draft, args);
@@ -1478,7 +1534,7 @@ export class MarketOffers implements MarketOffersApi {
       const name = textArg(args.name, "name", OFFER_NAME_MAX);
       if (name === undefined) throw new InputError("name is required to create a service.");
       if (description === undefined) throw new InputError("description is required to create a service: what the buyer gets, what to send and what comes back.");
-      if (priceCents === undefined && exactPrice(args) === undefined) throw new InputError("Give price_usd or price_lamports to create a service.");
+      const price = draftPrice(args);
       const same = name.toLowerCase();
       const existing = agent.earn.offers.find((entry) => entry.name.toLowerCase() === same) ?? drafts.find((entry) => entry.name.toLowerCase() === same);
       if (existing !== undefined && retired.has(existing.id)) {
@@ -1492,12 +1548,12 @@ export class MarketOffers implements MarketOffersApi {
         return refuse(`${agent.name} already has a service called ${existing.name} (id ${existing.id}). Use change or resume with that id.`);
       }
       if ([...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind === "create" && ask.intent.name.toLowerCase() === same)) {
-        return refuse(`Putting ${name} on offer already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+        return alreadyAsked(`Putting ${name} on offer`);
       }
       if (agent.earn.offers.filter((entry) => entry.wanted).length + drafts.length >= MAX_OFFERS) {
         return refuse(`An agent can offer up to ${MAX_OFFERS} services. Retire one first.`);
       }
-      return this.#offerNew(context, { name, description, priceCents: priceCents ?? null, lamports: exactPrice(args), terms: toolTerms(period === undefined ? args : { ...args, delivery_secs: period } as OfferToolArgs) }, null);
+      return this.#offerNew(context, { name, description, ...price, terms: toolTerms(period === undefined ? args : { ...args, delivery_secs: period } as OfferToolArgs) }, null);
     }
 
     const current = offer!;
@@ -1510,13 +1566,19 @@ export class MarketOffers implements MarketOffersApi {
     const summary = description !== undefined && description !== current.summary ? description : null;
     const newCents = priceCents !== undefined && priceCents !== current.price.usdCents ? priceCents : null;
     const deliverySecs = period !== current.deliverySecs ? period : undefined;
+    const token = usdcPrice(args);
     const lamports = exactPrice(args);
+    const currentToken = current.price.mint != null ? tokenOf(current.price) : undefined;
+    if (currentToken ? lamports || priceCents !== undefined : token)
+      return refuse("Create a new service to change currency.");
     const terms = toolTerms(args, current.terms);
+    if (current.price.mint != null && terms?.childPolicy) return refuse("Remove the supplier terms in Market before offering this USDC service.");
     if (current.listed && terms && terms.category !== (current.terms?.category ?? "other")) return refuse("The category is fixed once a service is listed.");
     const changedTerms = JSON.stringify(terms) !== JSON.stringify(current.terms);
-    if (action === "change" && deliverySecs === undefined && !changedTerms && (!lamports || lamports === current.price.lamports) && summary === null && newCents === null) return refuse("Nothing to change: give a new description, terms or price.");
+    if (action === "change" && deliverySecs === undefined && !changedTerms && (!token || token.units === current.price.units) && (!lamports || lamports === current.price.lamports) && summary === null && newCents === null) return refuse("Nothing to change: give a new description, terms or price.");
     // The same price goes back exactly as the wallet holds it.
-    const price: Price = newCents !== null ? { usdCents: newCents } : { lamports: lamports ?? current.price.lamports };
+    const price: Price = currentToken ? token ?? currentToken :
+      newCents !== null ? { usdCents: newCents } : { lamports: lamports ?? current.price.lamports };
     const intent: Intent = { kind: action, offerId: current.id, name: current.name, summary: summary ?? current.summary, price, terms, ...(deliverySecs !== undefined && { deliverySecs }) };
     // What does not come back: a listing for a service not on the marketplace yet, a check of new words.
     const metadataChanged = summary !== null || (changedTerms &&
@@ -1552,8 +1614,6 @@ export class MarketOffers implements MarketOffersApi {
     const asDraft: Intent = { kind: "create", name: draft.name, summary: "", price: { usdCents: 0 }, draftId: draft.id };
     if (action === "retire" || action === "change") {
       const description = action === "change" ? textArg(args.description, "description", OFFER_DESCRIPTION_MAX) : undefined;
-      const priceCents = action === "change" ? centsArg(args.price_usd) : undefined;
-      const native = action === "change" ? exactPrice(args) : undefined;
       const done = this.#saving(agent.id) ? BUSY : await this.#withLock<OfferToolResult>(agent.id, async () => {
         // Queued behind a change that ended unknown: looked at again now that the lock is this one's.
         if (this.#saving(agent.id)) return refuse(SAVING);
@@ -1568,8 +1628,7 @@ export class MarketOffers implements MarketOffersApi {
           this.#save(network);
           return { ok: true, outcome: "draft", message: "The draft was deleted. Nothing was spent." };
         }
-        const changed: OfferDraft = { ...current, description: description ?? current.description, priceCents: native ? null : priceCents ?? current.priceCents,
-          lamports: priceCents !== undefined ? undefined : native ?? current.lamports, terms: toolTerms(args, current.terms) };
+        const changed: OfferDraft = { ...current, description: description ?? current.description, ...draftPrice(args, current), terms: toolTerms(args, current.terms) };
         book.drafts[agent.id] = list.map((entry) => (entry.id === draft.id ? changed : entry));
         this.#save(network);
         return { ok: true, outcome: "draft", message: "The draft was changed. Nothing was spent.", service: draftLine(changed, go) };
@@ -1580,13 +1639,10 @@ export class MarketOffers implements MarketOffersApi {
     if (!go.canGoLive && !go.setup) return refuse(`It cannot go on offer yet. ${go.note ?? ""}`.trim());
     if (agent.earn.retired) return refuse(`${agent.name} stopped earning for good, so it cannot offer services.`);
     if ([...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind === "create" && ask.intent.draftId === draft.id)) {
-      return refuse(`Putting ${draft.name} on offer already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+      return alreadyAsked(`Putting ${draft.name} on offer`);
     }
     const description = textArg(args.description, "description", OFFER_DESCRIPTION_MAX);
-    const priceCents = centsArg(args.price_usd);
-    const native = exactPrice(args);
-    return this.#offerNew(context, { name: draft.name, description: description ?? draft.description, priceCents: native ? null : priceCents ?? draft.priceCents,
-      lamports: priceCents !== undefined ? undefined : native ?? draft.lamports, terms: toolTerms(args, draft.terms) }, draft.id);
+    return this.#offerNew(context, { name: draft.name, description: description ?? draft.description, ...draftPrice(args, draft), terms: toolTerms(args, draft.terms) }, draft.id);
   }
 
   #list(context: RunContext): OfferToolResult {
@@ -1604,7 +1660,7 @@ export class MarketOffers implements MarketOffersApi {
       ...pending.filter(ask => ask.view.progress).map(ask => `${ask.view.name}: ${ask.view.progress}`),
       !agent.earn.enabled && !agent.earn.retired ? `Market will ask to turn on Earns for ${agent.name} when offering a service.` : null,
       ...[...this.#outcomes.values()].filter(entry => entry.agentId === agent.id && entry.network === context.network).slice(-3).map(entry => `${entry.title}: ${entry.body}`),
-      waiting.length > 0 ? `${waiting.length === 1 ? "One change waits" : `${waiting.length} changes wait`} for the user's yes on their cards in this chat.` : null,
+      waiting.length > 0 ? `${waiting.length === 1 ? "One change waits" : `${waiting.length} changes wait`} for approval under Waiting for you in Market.` : null,
       unknown > 0 ? `Market has not yet shown what became of ${unknown === 1 ? "one change" : `${unknown} changes`} sent for it.` : null,
     ].filter((note): note is string => typeof note === "string" && note.length > 0);
     return {
@@ -1621,7 +1677,7 @@ export class MarketOffers implements MarketOffersApi {
   }
 
   /** A new service: a draft while this computer takes no jobs, else a request for the user's yes. */
-  #offerNew(context: RunContext, service: Pick<OfferDraft, "name" | "description" | "priceCents" | "lamports" | "terms">, draftId: string | null): Promise<OfferToolResult> | OfferToolResult {
+  #offerNew(context: RunContext, service: Pick<OfferDraft, "name" | "description" | "priceCents" | "lamports" | "token" | "terms">, draftId: string | null): Promise<OfferToolResult> | OfferToolResult {
     const { agent, network, go } = context;
     if (draftId === null && (!go.canGoLive || !agent.earn.enabled)) {
       const draft: OfferDraft = { id: `draft_${randomBytes(8).toString("hex")}`, ...service, createdAt: this.#now() };
@@ -1636,7 +1692,7 @@ export class MarketOffers implements MarketOffersApi {
         service: draftLine(draft, go),
       };
     }
-    const intent: Intent = { kind: "create", name: service.name, summary: service.description, price: service.lamports ? { lamports: service.lamports } : { usdCents: service.priceCents! }, terms: service.terms, draftId };
+    const intent: Intent = { kind: "create", name: service.name, summary: service.description, price: service.token ?? (service.lamports ? { lamports: service.lamports } : { usdCents: service.priceCents! }), terms: service.terms, draftId };
     return this.#ask(context, "new", intent, undefined, { ...service, charged: true, cost: agent.earn.offerCost });
   }
 
@@ -1647,7 +1703,7 @@ export class MarketOffers implements MarketOffersApi {
     if (!context.stillAllowed()) return refuse(STOPPED);
     const offerId = intent.kind === "create" ? null : intent.offerId;
     if (offerId !== null && [...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind !== "create" && ask.intent.offerId === offerId)) {
-      return refuse(`A change to ${service.name} already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+      return alreadyAsked(`A change to ${service.name}`);
     }
     // A change that may move money is asked with the wallet's own figures, or not at all.
     const publish = kind === "new" || kind === "back";
@@ -1663,11 +1719,11 @@ export class MarketOffers implements MarketOffersApi {
       // That read took a moment: the call may have been stopped, or the same change asked for, meanwhile.
       if (!context.stillAllowed()) return refuse(STOPPED);
       if (offerId !== null && [...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind !== "create" && ask.intent.offerId === offerId)) {
-        return refuse(`A change to ${service.name} already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+        return alreadyAsked(`A change to ${service.name}`);
       }
       if (intent.kind === "create" && [...this.#asks.values()].some((ask) => ask.view.agentId === agent.id && ask.intent.kind === "create" &&
         (ask.intent.name.toLowerCase() === intent.name.toLowerCase() || (intent.draftId !== null && ask.intent.draftId === intent.draftId)))) {
-        return refuse(`Putting ${intent.name} on offer already has its card in this chat for the user to answer; do not ask again. If they ask later, market_offer with action list says the outcome.`);
+        return alreadyAsked(`Putting ${intent.name} on offer`);
       }
     }
     const charged = service.charged;
@@ -1752,8 +1808,8 @@ export class MarketOffers implements MarketOffersApi {
       ok: true,
       outcome: "waiting",
       // Said so that it stays true once the person answers (rt14-a bug 2, rt14-c bug 1): no turn of the agent's runs then.
-      message: ask.view.progress ? `${ask.view.progress} The card in this chat shows each step. If the user asks later, market_offer with action list says the outcome: Live, or what went wrong.` :
-        `Asked the user to ${ASKED[ask.view.kind]}, on its card in this chat (also in Market). The card shows what happens when they answer; nothing is sent before their yes.${cost}${moves} The outcome is not known in this turn: do not tell the user it is or is not on offer. If they ask later, market_offer with action list says it: Live, their no, or what went wrong. ${WHILE_A_CARD_WAITS} ${PERSON_WORDS}`,
+      message: ask.view.progress ? `${ask.view.progress} If the user asks later, market_offer with action list says the outcome: Live, or what went wrong.` :
+        `Asked the user to ${ASKED[ask.view.kind]}. They can review the card under Waiting for you in Market. Nothing is sent before their yes.${cost}${moves} The outcome is not known in this turn: do not tell the user it is or is not on offer. If they ask later, market_offer with action list says it: Live, their no, or what went wrong. ${WHILE_A_CARD_WAITS} ${PERSON_WORDS}`,
     };
   }
 
@@ -1779,8 +1835,17 @@ export class MarketOffers implements MarketOffersApi {
     // name already used, a connection it could not reach); only an answer that never came says NO_QUOTE.
     if (!read.ok) return walletWords(read.error) ? read.error.message : NO_QUOTE;
     const quote = validQuote(read.result, agentId);
-    if (intent.terms && !quote?.sellerTerms) return "This wallet cannot quote the service terms. Update Market and try again.";
-    return quote && completeOfferFunding(fundingOf(quote)) ? quote : NO_QUOTE;
+    if (!quote || !("price" in intent)) return NO_QUOTE;
+    if ("mint" in intent.price) {
+      const expected = intent.price;
+      const matches = (amount?: Money | null) => tokenAmount(amount) && amount.units === expected.units &&
+        amount.mint === expected.mint && amount.decimals === expected.decimals;
+      if (!matches(quote.offerPrice) || !matches(quote.sellerFunding?.price) || quote.sellerTerms?.childPolicy) return NO_QUOTE;
+    } else if (quote.offerPrice?.mint != null || quote.sellerFunding?.price?.mint != null) return NO_QUOTE;
+    if (intent.terms && !quote.sellerTerms) return "This version of Market cannot quote the service terms. Update Market and try again.";
+    if (quote.shortfall && quote.shortfall.lamports !== "0")
+      return `Add ${exactAmount(quote.shortfall)} to the main balance. Then request a new quote.`;
+    return completeOfferFunding(fundingOf(quote)) ? quote : NO_QUOTE;
   }
 
   /**

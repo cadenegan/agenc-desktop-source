@@ -146,9 +146,10 @@ export async function roomSelfTest(
   modelDisk = false,
 ): Promise<RoomSelfTest> {
   const started = Date.now();
-  const attempt = () => checkRoom(host, assets, scratchDir, limits, signal, modelDisk);
-  let result = await attempt();
-  if (result.coldTimeout && !signal?.aborted) result = await attempt();
+  const attempt = (within: RoomLimits) => checkRoom(host, assets, scratchDir, within, signal, modelDisk);
+  let result = await attempt(limits);
+  // The second try starts each machine only once, or the whole check could outlast the 120 seconds the wallet gives it.
+  if (result.coldTimeout && !signal?.aborted) result = await attempt({ ...limits, readyMs: 0 });
   return {...result.report, ms: Date.now() - started};
 }
 
@@ -169,14 +170,16 @@ async function checkRoom(host: RoomHost, assets: RoomAssets, scratchDir: string,
   // The folder the rooms are kept in sits in the app's own data.
   const hostData = dirname(scratchDir);
   // A program on the real computer that the room must not be able to see.
-  const marked = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)", token], { stdio: "ignore" });
+  const marked = spawn(host.node?.command ?? process.execPath, ["-e", "setTimeout(() => {}, 120000)", token],
+    { stdio: "ignore", env: host.node?.env ?? process.env });
+  marked.once("error", error => { failure ??= error.message; });
   // A secret in this program's own environment, as a key would be.
   const hadSecret = process.env[PROBE_SECRET_NAME];
   process.env[PROBE_SECRET_NAME] = secret;
   try {
     await mkdir(outside, { recursive: true, mode: 0o700 });
     await writeFile(canary, `${token}\n`, { mode: 0o600 });
-    const room = await openRoom(host, assets, join(base, "room"), limits);
+    const room = await openRoom(host, assets, join(base, "room"), limits, scratchDir);
     try {
       for (const round of [1, 2] as const) {
         const script = probeScript(round, { canary, hostHome, hostData, token });

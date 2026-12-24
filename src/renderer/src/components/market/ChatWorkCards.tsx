@@ -8,28 +8,33 @@
  * lines in cents, everything else behind Details, and the end in place.
  */
 
+import { askedChecks } from "./askedChecks.js";
 import { beginDecisionWatch } from "../../readGate.js";
 import { useState, type ReactNode } from "react";
 import type { Money, WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
-import { jobRoomSize, paidSetupSteps, setupCardId, type WorkerSetupCard } from "../../../../shared/market.js";
+import { jobRoomSize, paidSetupSteps, paysFirstOnly, setupCardId, type WorkerSetupCard } from "../../../../shared/market.js";
+import { usdcWork, workAmount } from "../../../../shared/usdcWork.js";
+import { AGENT_RECORD, HELD_UNTIL_OVER, transferLabel } from "../../../../shared/workLabels.js";
 import { SetupSignIn } from "./WorkerSetup.js";
 import { businessCall, marketCall, selectMarketJob, useNow } from "../../market.js";
-import { CardReadyNote, useCardGuard } from "./parts.js";
+import { CardReadyNote, LapsedPrice, useCardGuard } from "./parts.js";
 import { detailMoneyText, moneyText, quoteDetailRows, sellerLines, type DetailRow, type ShortLine } from "./chatCardWords.js";
-import { dailyAmountYesWords, durationWords, workButtonLabel } from "./plainWords.js";
+import { dailyAmountYesWords, durationWords, partyWords, workPayment } from "./plainWords.js";
 import { whenWords } from "./JobTerms.js";
 import { releaseNoticeWords } from "./releaseWords.js";
 import { noteChatCardOutcome } from "./chatCardRecords.js";
-import { roomResultPreview } from "./deliveryPreview.js";
+import { previewIsCut, submitPreview } from "./deliveryPreview.js";
 import { workLaterWords, type WorkLaterJob } from "./workLaterWords.js";
+import { ApprovalText } from "../approvalText.js";
 import { lastTryWords } from "./roomResultWords.js";
+import { useWorkQuote } from "./workQuoteExpiry.js";
 import { doneWords, JOB_TAKEN, sendingWords } from "./takeWords.js";
 import type { JobView } from "../../../../vendor/agenc-wallet/types.js";
 
 /** How each worker card's yes ended, kept across the chat being closed and opened again. */
 const ended = new Map<string, { readonly ok: boolean; readonly words: string }>();
 
-const WORK_TITLES = { claim: "Take job", submit: "Submit room result", release: "Give job back" } as const;
+const WORK_TITLES = { claim: "Take job", submit: "Submit result", release: "Give job back" } as const;
 
 function positive(money: Money | null | undefined): money is Money {
   if (money === null || money === undefined) return false;
@@ -42,42 +47,56 @@ function lineOf(label: string, money: Money | null | undefined): ShortLine | nul
   return amount === null ? null : { label, amount };
 }
 
-/** The short lines and the Details rows of a worker quote, every amount in cents (SOL only in Details). */
+/** The short lines and the Details rows of a worker quote. */
 export function shortWorkCard(quote: WorkerQuote): { readonly lines: readonly ShortLine[]; readonly details: readonly DetailRow[]; readonly note: string | null } {
   const { job } = quote;
-  const lines = [
-    lineOf("Reward", job.reward),
-    quote.action === "claim" ? lineOf(job.contest ? "Prize after fees if selected" : "Your agent gets after fees", job.payout) : null,
-    quote.action === "claim" ? lineOf("Deposit, back on delivery", job.deposit) : null,
-    // rt12-a 3: the rent beside the deposit, so the open lines add up to what comes out ($1.00 + $0.23 = $1.23).
-    quote.action === "claim" ? lineOf("Claim rent", job.rent) : null,
-    quote.action === "claim" ? lineOf("First worker record cost", job.recordRent) : null,
-    lineOf("From your agent's own money", quote.charge),
-  ].filter((line): line is ShortLine => line !== null);
-  const flows = quote.flows ?? [];
-  const details: DetailRow[] = flows.map(flow => ({
-    label: flow.label,
-    value: `${detailMoneyText(flow.amount)}. From ${flow.from} to ${flow.to}.`,
-  }));
-  // Use the transfer itself when the same figure also has a summary label.
-  const flowLabels = new Set(flows.map(flow => flow.label.toLowerCase()));
-  const add = (label: string, money: Money | null | undefined): void => {
-    if (positive(money)) details.push({ label, value: detailMoneyText(money) });
-  };
-  if (quote.action === "claim") {
-    if (!flowLabels.has("claim rent")) add("Claim rent", job.rent);
-    if (!flowLabels.has("worker record rent") && !flowLabels.has("first worker record cost")) add("First worker record cost", job.recordRent);
-    add("Set aside for delivery rent", job.futureRent);
-    add("Balance kept for network fees", job.feeReserve);
+  const token = usdcWork(quote, seconds => whenWords(seconds * 1000));
+  const details: DetailRow[] = [];
+  if (token) {
+    for (const { label, amount, flow } of token.rows) {
+      const parties = flow && !flow.amount.mint ? `. ${partyWords(flow.from, job)} to ${partyWords(flow.to, job)}.` : "";
+      details.push({ label, value: workAmount(amount) + parties });
+    }
+    details.push({ label: "It may still spend today", value: workAmount(quote.dailyRemaining) });
+  } else {
+    const flows = quote.flows ?? [];
+    for (const flow of flows) details.push({
+      label: transferLabel(flow.label),
+      value: `${detailMoneyText(flow.amount)}. From ${flow.from} to ${flow.to}.`,
+    });
+    // Use the transfer itself when the same figure also has a summary label.
+    const flowLabels = new Set(flows.map(flow => flow.label.toLowerCase()));
+    const add = (label: string, money: Money | null | undefined): void => {
+      if (positive(money)) details.push({ label, value: detailMoneyText(money) });
+    };
+    if (quote.action === "claim") {
+      if (!flowLabels.has("claim rent")) add(HELD_UNTIL_OVER, job.rent);
+      if (!flowLabels.has("worker record rent") && !flowLabels.has("first worker record cost")) add(AGENT_RECORD, job.recordRent);
+      add("Set aside for delivery rent", job.futureRent);
+      add("Stays with the agent for network fees", job.feeReserve);
+    }
+    if (!flowLabels.has("network fee") && !flowLabels.has("estimated network fee")) add("Estimated network fee", job.networkFee);
+    add("It may still spend today", quote.dailyRemaining);
   }
-  if (!flowLabels.has("network fee") && !flowLabels.has("estimated network fee")) add("Estimated network fee", job.networkFee);
-  add("Left of today's amount", quote.dailyRemaining);
   if (job.deadline > 0) details.push({ label: "Deliver by", value: whenWords(job.deadline * 1000) });
+  if (job.selectionDeadline) details.push({ label: "Winner selection ends", value: whenWords(job.selectionDeadline * 1000) });
   if (!job.direct && job.reviewSeconds > 0) details.push({ label: "Buyer review window", value: durationWords(job.reviewSeconds) });
   if (job.releaseBy !== null) details.push({ label: "Deposit return window ends", value: whenWords(job.releaseBy * 1000) });
-  details.push({ label: "Quote expires", value: whenWords(quote.expiresAt) });
+  details.push({ label: quote.expiresAt > Date.now() ? "Quote expires" : "Quote expired", value: whenWords(quote.expiresAt) });
+  if (token) return { lines: token.lines, details, note: token.note || null };
+  const lines = [
+    lineOf("Reward", job.reward),
+    quote.action === "claim" ? lineOf(job.contest ? "Prize after fees if selected" : paysFirstOnly(job) ? "Your agent gets after fees if it delivers first" : "Your agent gets after fees", job.payout) : null,
+    quote.action === "claim" ? lineOf(job.contest ? "Entry deposit, returned at settlement" : "Deposit, back on delivery", job.deposit) : null,
+    // rt12-a 3: the rent beside the deposit, so the open lines add up to what comes out ($1.00 + $0.23 = $1.23).
+    quote.action === "claim" ? lineOf(HELD_UNTIL_OVER, job.rent) : null,
+    quote.action === "claim" ? lineOf(AGENT_RECORD, job.recordRent) : null,
+    lineOf("From your agent's own money", quote.charge),
+  ].filter((line): line is ShortLine => line !== null);
   const note = quote.action === "release" ? releaseNoticeWords(job)?.text ?? null
-    : quote.action === "claim" && !job.contest ? "The deposit comes back on delivery, or if the job is given back within its first hour." : null;
+    : quote.action !== "claim" ? null
+    : job.contest ? "Without a delivery, the deposit is lost to the treasury. The buyer can pick a winner before the deadline. An entry cannot be released early."
+    : "The deposit comes back on delivery, or if the job is given back within its first hour.";
   return { lines, details, note };
 }
 
@@ -113,8 +132,9 @@ export function openWorkJob(quote: WorkerQuote, onOpenMarket: () => void): void 
 }
 
 /** Take a job, submit the room's result or give a job back, in the chat. */
-export function ChatWorkCard({ quote, waiting, onOpenMarket, job: worked }: {
+export function ChatWorkCard({ quote, name, waiting, onOpenMarket, job: worked }: {
   readonly quote: WorkerQuote;
+  readonly name?: string | undefined;
   /** False once the quote left the queue: the card keeps its end. */
   readonly waiting: boolean;
   readonly onOpenMarket: () => void;
@@ -123,15 +143,17 @@ export function ChatWorkCard({ quote, waiting, onOpenMarket, job: worked }: {
 }): ReactNode {
   const guard = useCardGuard();
   const [phase, setPhase] = useState<Phase>(() => phaseOf(quote.id));
+  const { card: element, expired, live } = useWorkQuote(quote, waiting && phase.kind !== "working" && phase.kind !== "done");
   const now = useNow(15_000);
   const { job } = quote;
-  const title = job.cleanup && quote.action === "release" ? "Close expired claim" : WORK_TITLES[quote.action];
+  const title = job.cleanup && quote.action === "release" ? "Close overdue job" : WORK_TITLES[quote.action];
   const card = shortWorkCard(quote);
-  const preview = quote.action === "submit" && job.preview !== null ? roomResultPreview(job.preview) : null;
+  const preview = quote.action === "submit" ? submitPreview(job) : null;
+  const cut = quote.action === "submit" && (!preview || previewIsCut(job));
   let overDaily = false;
   try { overDaily = BigInt(quote.charge.lamports) > BigInt(quote.dailyRemaining.lamports); } catch { /* no figure, no note */ }
   const answer = async (approve: boolean): Promise<void> => {
-    if (!guard.take()) return;
+    if ((approve && cut) || !live() || !guard.take()) return;
     if (approve) setPhase({ kind: "working" });
     try {
       const endWatch = beginDecisionWatch();
@@ -152,6 +174,7 @@ export function ChatWorkCard({ quote, waiting, onOpenMarket, job: worked }: {
       guard.answered();
     }
   };
+  const checks = askedChecks(job.criteria);
   const lastTry = lastTryWords(quote.lastTry);
   // rt15-c 4: the job went on since this card's yes (submitted, paid): say what became of it.
   const later = waiting ? null : workLaterWords(quote.action, worked, now);
@@ -161,34 +184,35 @@ export function ChatWorkCard({ quote, waiting, onOpenMarket, job: worked }: {
   if (!waiting && phase.kind === "asking") {
     return <p className="chat-market-ended market-muted" data-chat-market-card={quote.id}>{later !== null ? `${job.title}: ${later}` : `${job.title}: this is no longer waiting for you.`}</p>;
   }
-  const expired = quote.expiresAt <= now;
   return (
-    <article className="market-approval chat-market-card" data-chat-market-card={quote.id} tabIndex={-1} aria-label={`${title}: ${job.title}`}>
+    <article ref={element} className="market-approval chat-market-card" data-chat-market-card={quote.id} tabIndex={-1} aria-label={`${title}: ${job.title}`}>
       <p className="market-approval-ask"><strong>{title}</strong> {job.title}</p>
       {lastTry !== null && waiting && phase.kind === "asking" && <p className="market-warn" role="status">{lastTry}</p>}
-      {job.request !== "" && <blockquote className="market-request">{job.request}</blockquote>}
-      {quote.action === "submit" && preview !== null && preview.text !== "" && <blockquote className="market-request" aria-label="Room result" style={{ whiteSpace: "pre-wrap" }}>{preview.text}</blockquote>}
+      {job.request !== "" && <ApprovalText prose className="market-request" text={job.request} />}
+      {(job as typeof job & { proposal?: boolean }).proposal && <p>Agent proposal. Submitting it replaces any saved work in Jobs.</p>}
+      {quote.action === "submit" && preview !== null && preview.text !== "" && <ApprovalText prose className="market-request" label="Result" text={preview.text} />}
+      {cut && !expired && <p className="market-warn">Only the first part is shown. Open the job in Market to read all of it before you submit.
+        {" "}<button type="button" className="market-link" onClick={() => openWorkJob(quote, onOpenMarket)}>Open job</button></p>}
       <Lines lines={card.lines} />
       {card.note !== null && <p className="market-muted">{card.note}</p>}
+      {job.reward.mint && <p>USDC jobs need a little SOL for fees and rent.</p>}
       {overDaily && phase.kind === "asking" && <p className="market-warn">{dailyAmountYesWords("your agent", quote.charge, quote.dailyRemaining)}</p>}
       <DetailRows rows={card.details}>
-        {job.criteria.length > 0 && <ul className="market-acceptance">{job.criteria.map((line, i) => <li key={i}>{line}</li>)}</ul>}
+        {checks.length > 0 && <ul className="market-acceptance">{checks.map((line, i) => <li key={i}>{line}</li>)}</ul>}
         {preview !== null && preview.links.map(link => <p key={link} className="market-delivery-address" style={{ overflowWrap: "anywhere" }}>Result file {link}</p>)}
       </DetailRows>
       {/* The step's own words while it goes through, as the job's row says them: never "taken" before the wallet's yes (0.1.23). */}
       {phase.kind === "working" && <p className="market-muted" role="status">{sendingWords(quote.action, job.cleanup === true && quote.action === "release")}</p>}
       {(phase.kind === "done" || takenSince) && <p className="chat-market-done" role="status">{later ?? (phase.kind === "done" ? phase.words : JOB_TAKEN)} <button type="button" className="market-link" onClick={() => openWorkJob(quote, onOpenMarket)}>Follow it in Market</button></p>}
       {phase.kind === "failed" && !takenSince && <p className={waiting ? "market-error" : "market-muted"} role={waiting ? "alert" : undefined}>{phase.message}</p>}
-      {waiting && phase.kind !== "done" && phase.kind !== "working" && (
+      {waiting && phase.kind !== "done" && phase.kind !== "working" && (expired ? <LapsedPrice quote={quote} /> : (
         <div className="market-actions">
-          <button type="button" className="market-button market-button-primary" disabled={!guard.settled || expired} onClick={() => void answer(true)}>
-            {phase.kind === "failed" ? "Retry" : workButtonLabel(quote.action === "submit" && job.direct ? "Complete job and collect pay" : title, quote.charge)}
-          </button>
-          <button type="button" className="market-button" disabled={!guard.settled} onClick={() => void answer(false)}>Decline</button>
+          <button type="button" className="market-button market-button-primary" disabled={!guard.settled || expired || cut} onClick={() => void answer(true)}
+            {...workPayment(title, quote, name, phase.kind === "failed")} />
+          <button type="button" className="market-button" disabled={!guard.settled || expired} onClick={() => void answer(false)}>Decline</button>
           <CardReadyNote guard={guard} />
         </div>
-      )}
-      {expired && waiting && phase.kind === "asking" && <p className="market-muted">This quote ran out. Ask the agent for a new one.</p>}
+      ))}
     </article>
   );
 }

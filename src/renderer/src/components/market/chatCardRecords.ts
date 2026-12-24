@@ -1,8 +1,8 @@
 /**
  * Where each Market card of a chat was asked, and how it ended, kept on this computer (real test 5 bug 4).
  * A card is anchored after the turn that asked for it: the chat's newest user message when the card first
- * shows. After a relaunch the wallet's queue is empty, so a chat draws its past cards from these records,
- * as plain lines (answered, declined, Live, lapsed), never as buttons.
+ * shows. A chat draws past cards from these records as plain lines. Only the live wallet queue
+ * supplies a card with buttons.
  */
 
 export type ChatCardOutcome = "waiting" | "answered" | "live" | "declined" | "lapsed" | "ended";
@@ -74,6 +74,37 @@ export function chatCardRecords(sessionId: string): readonly ChatCardRecord[] {
   return book()[sessionId] ?? [];
 }
 
+/**
+ * A background wallet can outlive the chat map in the main process. Recover
+ * placement only for a live wallet quote that matches one chat unambiguously.
+ * A new mapping from a tool always wins, even when it reused the quote.
+ */
+export function chatsForLiveCards(
+  chats: Readonly<Record<string, string>>,
+  work: readonly import("../../../../vendor/agenc-wallet/types.js").WorkerQuote[],
+  approvals: readonly import("../../../../vendor/agenc-wallet/types.js").ApprovalView[],
+): Readonly<Record<string, string>> {
+  const missing = new Map<string, Pick<ChatCardRecord, "expiresAt" | "action" | "job">>();
+  for (const q of work) if (!chats[q.id]) missing.set(q.id, {
+    expiresAt: q.expiresAt, action: q.action, job: `earn_${q.agentId}_${q.job.task}`,
+  });
+  for (const a of approvals) if (!chats[a.id] && a.jobId && buyerCardJob(a.id) === a.jobId)
+    missing.set(a.id, { expiresAt: a.expiresAt });
+  if (!missing.size) return chats;
+  const found = new Map<string, string | null>();
+  for (const [session, rows] of Object.entries(book())) {
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      const card = missing.get(row?.id);
+      if (!card || row.outcome !== "waiting" || !row.expiresAt || row.expiresAt <= Date.now() ||
+          row.expiresAt !== card.expiresAt || row.action !== card.action || row.job !== card.job) continue;
+      found.set(row.id, found.has(row.id) ? null : session);
+    }
+  }
+  const recovered = [...found].filter((pair): pair is [string, string] => pair[1] !== null);
+  return recovered.length ? { ...chats, ...Object.fromEntries(recovered) } : chats;
+}
+
 /** The first sight of a card fixes its place; later sights only refresh its title. Returns its anchor. */
 export function noteChatCard(sessionId: string, card: { readonly id: string; readonly title: string; readonly expiresAt?: number | undefined;
   readonly job?: string; readonly action?: ChatCardRecord["action"] },
@@ -107,7 +138,7 @@ export function noteChatCard(sessionId: string, card: { readonly id: string; rea
 }
 
 /**
- * A card kept for a chat that is not on screen (rt16-a 4: the "Room result submitted" record existed only when its
+ * A card kept for a chat that is not on screen (rt16-a 4: the "Result submitted" record existed only when its
  * chat was open while the Submit card waited). It has no turn yet; the chat places it when it first shows it.
  */
 export function noteChatCardAway(sessionId: string, card: { readonly id: string; readonly title: string; readonly expiresAt?: number | undefined;
@@ -125,6 +156,17 @@ export function noteChatCardAway(sessionId: string, card: { readonly id: string;
     ...(card.expiresAt !== undefined ? { expiresAt: card.expiresAt } : {}),
     ...(card.job !== undefined ? { job: card.job } : {}), ...(card.action !== undefined ? { action: card.action } : {}) };
   save({ ...all, [sessionId]: [...rows, row].slice(-PER_CHAT) });
+}
+
+/** A new price is the same question on the same turn. Keep the position, never the old decision id. */
+export function replaceWorkRecord(id: string, next: string, expiresAt: number): void {
+  const all = book();
+  for (const [chat, rows] of Object.entries(all)) {
+    const row = rows.find(one => one.id === id && one.action && one.outcome === "waiting");
+    if (!row) continue;
+    save({ ...all, [chat]: rows.map(one => one === row ? { ...row, id: next, expiresAt } : one) });
+    return;
+  }
 }
 
 /** How a card ended, in whichever chat holds it. */
@@ -191,6 +233,12 @@ export function chatCardRecordWords(record: ChatCardRecord, now = Date.now()): s
  * read only "Haiku Writer: this is no longer waiting for you."). The chat's card says what happened.
  */
 const answeredInMarket = new Map<string, boolean>();
+
+/** A stale press can return a job already decided in another window or on a restored wallet. */
+export function approvalResult(job: Pick<import("../../../../vendor/agenc-wallet/types.js").JobView, "status">): boolean {
+  if (job.status === "needs_approval") throw new Error("This job still needs approval. Check Notifications in Market.");
+  return job.status !== "declined";
+}
 
 export function noteMarketAnswer(approvalId: string, approve: boolean): void {
   answeredInMarket.set(approvalId, approve);

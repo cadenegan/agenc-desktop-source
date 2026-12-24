@@ -1,12 +1,13 @@
 // Local preview wallet and an authenticated recovery/notification fixture.
 // review: "Waiting for you" shows one row per item; it presses Review and Details as a person would.
-module.exports = async function checkBusiness({review,js,place,until,untilText,clickText,gone,assert,reload}) {
+module.exports = async function checkBusiness({review,js,place,until,untilText,panelText,clickText,gone,assert,reload}) {
   await reload();
   await until('.market-balance');
   await place('Jobs');
   await js(`[...document.querySelectorAll('.market-tabs button')].find(b => b.innerText.startsWith('Working on')).click();`);
   await untilText('Set up to take work');
   await clickText('Set up to take work');
+  await place('Notifications');
   await untilText('Set up My assistant to take work');
   await review();
   await untilText('You will choose each open job');
@@ -19,6 +20,7 @@ module.exports = async function checkBusiness({review,js,place,until,untilText,c
   await js(`document.querySelector('[aria-label="Worker setup"] details summary').click();`);
   await untilText('Total from your main balance');
   await clickText('Approve worker setup');
+  await place('Jobs');
   await untilText('Browse open jobs');
   const setup = await js("return window.agenc.marketCall('overview',{}).then(v=>v.result.agents[0].earn)");
   assert.equal(setup.chooseOpenJobs,true);
@@ -59,21 +61,25 @@ module.exports = async function checkBusiness({review,js,place,until,untilText,c
       window.__mockMarketEarning({takeJobs:true,room:null});`);
   }
   await install();
-  await untilText('Earlier reminder');
+  await place('Notifications');
+  await panelText('Earlier reminder', '.market-needs');
   assert.equal(await js("return document.querySelector('.market-needs').innerText.includes('Repeated reminder')"),false,'a reminder that repeats a row is not drawn');
   await review();
   await clickText('Dismiss reminder','[aria-label="Earlier reminder"]');
   await reload();
   await until('.market-balance');
   await install();
-  await untilText('Missed reminder');
+  await place('Notifications');
+  await panelText('Missed reminder', '.market-needs');
   assert.equal(await js("return document.querySelector('.market-needs').innerText.includes('Earlier reminder')"),false);
   await clickText('Open job','[aria-label="Missed reminder"]');
   await until('.market-job.open .market-job-panel');
   const selected = await js("return window.agenc.marketCall('jobs.list',{role:'working'}).then(v=>v.result.jobs.find(j=>j.turnDown&&j.turnDown.disputed).title)");
   assert.ok(await js("return [...document.querySelectorAll('.market-job.open')].some(e=>e.innerText.includes(" + JSON.stringify(selected) + "))"));
   const recovery = '[aria-label="Restored business"]';
-  await untilText('Review restored work');
+  // The state of a restored backup comes with Market's next full read.
+  await place('Notifications');
+  await panelText('Review restored work', '.market-needs');
   await review();
   await untilText('Signed operations to reconcile');
   assert.ok(await js("return document.querySelector('" + recovery + " button:last-of-type') !== null"));

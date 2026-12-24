@@ -6,7 +6,7 @@
  * of three answers, and kept for a few minutes.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { abstractSocketScope, confinementAvailable } from "./confinement.js";
@@ -57,7 +57,7 @@ describe("reading the answers", () => {
   });
 
   it("asks only the agents whose own docs give such a check", () => {
-    expect(["claude-code", "codex", "grok", "antigravity", "gemini", "opencode", "hermes", "pi", "acp:Peer"].filter(hasSignInCheck))
+    expect(["claude-code", "codex", "grok", "antigravity", "gemini", "opencode", "hermes", "pi", "dsh", "acp:Peer"].filter(hasSignInCheck))
       .toEqual(["claude-code", "codex"]);
   });
 });
@@ -106,6 +106,18 @@ function recordedCodex(name: string): () => FakeProcess {
 }
 
 describe("running the check", () => {
+  it("covers a relocated dsh home during other agents' sign-in checks", async () => {
+    const runs: Run[] = [];
+    const { deps: d, home } = deps({ runs, stdout: recorded("claude-auth-status-signed-out.json") });
+    const moved = mkdtempSync(join(home, "moved-"));
+    await readSignInState({ ...d, baseEnv: () => ({ ...d.baseEnv(), DSH_HOME: moved }) }, "claude-code");
+    expect(runs[0]!.env).not.toHaveProperty("DSH_HOME");
+    // Bubblewrap already covers /tmp as a whole.
+    // The wall resolves symlinks such as macOS /var before binding a path.
+    const canonical = realpathSync(moved);
+    if (!canonical.startsWith("/tmp/")) expect(runs[0]!.args).toContain(canonical);
+  });
+
   it("runs `claude auth status --json` inside the wall, from a private folder that is gone after", async () => {
     const runs: Run[] = [];
     const { deps: d, home } = deps({ runs, stdout: recorded("claude-auth-status-signed-out.json") });

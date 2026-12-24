@@ -1,4 +1,8 @@
-import { readFileSync, statSync } from "node:fs";
+import { CORE_SCHEMA, dump, load } from "js-yaml";
+import { parse as parseToml } from "../../third-party/smol-toml.mjs";
+import { DSH_HARNESS, DSH_SIGN_IN } from "../../../shared/outsideAgents.js";
+import { dshHomePath } from "../../outsideAgents/confinement.js";
+import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { refuseRealHomeInTests } from "./home.js";
@@ -9,35 +13,126 @@ import { encodeHermesCredential, hermesJobProfile, hermesJobRefusal, HERMES_JOB_
 
 const KEY = /^[A-Za-z0-9._~-]{16,8192}$/;
 
+/** Read small, regular dsh documents only. No fallback on a damaged or unprotected store. */
+function dshDocument(file: string, privateFile = false): unknown {
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > 256 * 1024 ||
+        (privateFile && process.platform !== "win32" && ((info.mode & 0o077) || info.uid !== process.getuid?.())))
+      throw new Error("Unreadable dsh settings.");
+    return load(readFileSync(fd, "utf8"), {
+      schema: CORE_SCHEMA,
+      // In particular, a DeepSeek field cannot alias a different provider's secret.
+      listener(event, state) {
+        if (event === "close" && "anchor" in state && state.anchor != null) throw new Error("Ambiguous dsh settings.");
+      },
+    });
+  } finally { closeSync(fd); }
+}
+
+const mapping = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+
+// Do not interpret profile plugins or evaluate Cordis expressions. A second route or key reference
+// cannot establish that this key is for the public DeepSeek API.
+function dshRouteSafe(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== "object") return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  return Object.entries(value).every(([name, field]) => {
+    if (/^(?:deepseek_)?base_?url$/i.test(name))
+      return typeof field === "string" && /^https:\/\/api\.deepseek\.com(?:\/(?:anthropic|v1))?\/?$/i.test(field);
+    if (/^api_?key_?env$/i.test(name)) return field === "DEEPSEEK_API_KEY";
+    if (name === "id" && field === "credentials") return false;
+    return dshRouteSafe(field, seen);
+  });
+}
+
+export const DSH_LOGIN_MISSING = DSH_SIGN_IN;
+export const DSH_LOGIN_BLOCKED = "Paid jobs need the default DeepSeek API address and key in dsh.";
+
+/** dsh-credentials-local: the managed reference wins over the inherited environment. Never read project files. */
+function dshOwn(env: Record<string, string | undefined>, home = homedir()) {
+  const dir = dshHomePath(home, env.DSH_HOME);
+  refuseRealHomeInTests(dir);
+  const blocked = { key: null, reason: DSH_LOGIN_BLOCKED };
+  if (MOVING_NAMES.dsh.some(name => env[name]?.trim())) return blocked;
+  try {
+    for (const name of ["cordis.patch.yml", "profiles/acp/cordis.patch.yml", "profiles/web/cordis.patch.yml", "settings.yaml"]) {
+      if (!dshRouteSafe(dshDocument(join(dir, name)))) return blocked;
+    }
+    const doc = dshDocument(join(dir, ".credentials.yaml"), true) ?? {};
+    if (!mapping(doc)) return blocked;
+    // The pinned CLI also accepts the pre-release flat string map. Desktop never migrates it.
+    const refs = doc.version === 1 ? doc.refs ?? {} : doc;
+    if (!mapping(refs) || (doc.version !== 1 && (Object.hasOwn(doc, "version") ||
+        !Object.keys(doc).every(k => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(k) && typeof doc[k] === "string")))) return blocked;
+    if ([doc, refs].some(source => Object.keys(source).some(name => /^(?:deepseek_)?base_?url$/i.test(name)))) return blocked;
+    const value = Object.hasOwn(refs, "DEEPSEEK_API_KEY") ? refs.DEEPSEEK_API_KEY : env.DEEPSEEK_API_KEY;
+    return typeof value === "string" && KEY.test(value) ? { key: value, reason: null }
+      : { key: null, reason: DSH_LOGIN_MISSING };
+  } catch { return blocked; }
+}
+
+export function readDshKey(env: Record<string, string | undefined> = process.env, home = homedir()): string | null {
+  return dshOwn(env, home).key;
+}
+
+function dshReader(shell: SellerEnv): OwnKeyReader {
+  const read = (seen: ReturnType<SellerEnv["snapshot"]>) => seen.ready
+    ? dshOwn({ ...seen.env, DEEPSEEK_API_KEY: shell.dshKey?.() ?? seen.env.DEEPSEEK_API_KEY })
+    : { key: null, reason: "Desktop could not check the dsh login yet." };
+  return {
+    provider: "DeepSeek", label: DSH_HARNESS.label,
+    read: () => read(shell.snapshot()).key,
+    readAsync: async () => read(await shell.ensure()).key,
+    unavailable: () => read(shell.snapshot()).reason,
+  };
+}
+
+const BASE_URL = /base_?url$/i;
+/** What stands under a name like base_url or baseUrl, at any depth. */
+const addresses = (value: unknown): unknown[] => value === null || typeof value !== "object" ? []
+  : Object.entries(value).flatMap(([name, field]) => BASE_URL.test(name) ? [field] : addresses(field));
+
+/** What a TOML file says; null when there is none, and when it is too large to read here or no TOML. */
+function tomlDocument(file: string): Record<string, unknown> | null {
+  try {
+    const bytes = readFileSync(file);
+    return bytes.length > 1024 * 1024 ? null : parseToml(new TextDecoder("utf-8", { fatal: true }).decode(bytes), { integersAsBigInt: "asNeeded" });
+  } catch { return null; }
+}
+
 /**
  * Grok Build: `[model.grok-build] api_key = "..."` in `<GROK_HOME or ~/.grok>/config.toml`, the documented
  * override of the built-in model (credential resolution: api_key, env_key, signed-in session, XAI_API_KEY;
- * measured with grok 1.0.5, whose own docs say so). The provider is xAI, so a section that sets another
- * base_url is not read. Only that one entry is read, and the file is never written. The OAuth session in
- * auth.json is not used: its format was not measured, and no renewal command that makes no model call was found.
+ * measured with grok 1.0.5, whose own docs say so). The provider is xAI, so no key is read where a base_url of this
+ * model, or of the whole program (a name at the top or in a table there), is not xAI's. TOML has many ways to write
+ * one value, so the file goes through a TOML parser. Only that one entry is taken, and the file is never written. The
+ * OAuth session in auth.json is not used: its format was not measured, and no renewal command that makes no model
+ * call was found.
  */
 export function readGrokKey(env: Record<string, string | undefined> = process.env, home = homedir()): string | null {
   const dir = env.GROK_HOME ? env.GROK_HOME : join(home, ".grok");
   refuseRealHomeInTests(dir);
-  let text: string;
-  try { text = readFileSync(join(dir, "config.toml"), "utf8"); } catch { return null; }
-  let inSection = false, key: string | null = null, foreign = false;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    // Every line that starts with "[" is a header (also with a trailing comment, and [[array tables]]).
-    if (line.startsWith("[")) {
-      const header = /^\[(\[?)\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$/.exec(line);
-      inSection = !!header && header[1] === "" && header[2]!.replace(/\s/g, "") === "model.grok-build";
-      continue;
-    }
-    if (!inSection) continue;
-    const kv = /^([A-Za-z_]+)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/.exec(line);
-    if (!kv) continue;
-    if (kv[1] === "api_key") key = kv[2]!;
-    if (kv[1] === "base_url" && !/^https:\/\/([a-z0-9-]+\.)*x\.ai(?:\/|$)/.test(kv[2]!)) foreign = true;
-  }
-  return !foreign && key !== null && KEY.test(key) ? key : null;
+  const { model: models, ...program } = tomlDocument(join(dir, "config.toml")) ?? {};
+  const own = mapping(models) ? models["grok-build"] : undefined;
+  if (!mapping(own)) return null;
+  const wide = Object.entries(program).flatMap(([name, value]) => mapping(value) ? Object.entries(value) : [[name, value] as const])
+    .filter(([name]) => BASE_URL.test(name)).map(([, value]) => value);
+  if ([...addresses(own), ...wide].some(url => typeof url !== "string" || !/^https:\/\/([a-z0-9-]+\.)*x\.ai(?:\/|$)/.test(url))) return null;
+  return typeof own.api_key === "string" && KEY.test(own.api_key) ? own.api_key : null;
 }
+
+/** A JSON file's text with the escapes in it written out, to look for a name where the file is not parsed. */
+const withoutEscapes = (json: string): string => json.replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 
 /**
  * OpenCode (measured, 1.19.6): `<XDG_DATA_HOME or ~/.local/share>/opencode/auth.json`, an object by provider id whose
@@ -56,11 +151,14 @@ export function readOpenCodeKey(provider: "opencode" | "opencode-go", env: Recor
   const configDir = join(env.XDG_CONFIG_HOME ? env.XDG_CONFIG_HOME : join(home, ".config"), "opencode");
   refuseRealHomeInTests(configDir);
   for (const name of ["config.json", "opencode.json", "opencode.jsonc"]) {
-    try { if (/baseURL/i.test(readFileSync(join(configDir, name), "utf8"))) return null; }
+    try { if (/baseURL/i.test(withoutEscapes(readFileSync(join(configDir, name), "utf8")))) return null; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null; }
   }
   try {
-    const entry = (JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as Record<string, { type?: unknown; key?: unknown } | null>)[provider];
+    const auth = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as Record<string, { type?: unknown; key?: unknown } | null>;
+    // An entry of a third kind is one this reader does not know: it can bring settings of its own, an address too.
+    if (Object.values(auth).some(e => e?.type !== "api" && e?.type !== "oauth")) return null;
+    const entry = auth[provider];
     return entry && entry.type === "api" && typeof entry.key === "string" && KEY.test(entry.key) ? entry.key : null;
   } catch { return null; }
 }
@@ -77,8 +175,9 @@ export function readPiKey(provider: string, env: Record<string, string | undefin
   // models.json can point a provider id at a company gateway whose key auth.json keeps under the same id: no own key then.
   try {
     const text = readFileSync(join(dir, "models.json"), "utf8");
-    let moved = /baseUrl/i.test(text);
-    try { const m = (JSON.parse(text) as { providers?: Record<string, { baseUrl?: unknown } | null> }).providers?.[provider]; moved = !!m && !!m.baseUrl; } catch { /* unreadable: keep the plain check */ }
+    let moved = /baseUrl/i.test(withoutEscapes(text));
+    // The provider's own address, and one model's in its list.
+    try { moved = addresses((JSON.parse(text) as { providers?: Record<string, unknown> }).providers?.[provider]).some(Boolean); } catch { /* unreadable: keep the plain check */ }
     if (moved) return null;
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null; }
   try {
@@ -154,8 +253,12 @@ export function readHermesOwn(env: Record<string, string | undefined> = process.
   const signIn = provider === "nous" ? "key" : Object.hasOwn(HERMES_PROVIDERS, provider) ? HERMES_PROVIDERS[provider]!.signIn : "none";
   // Not a key provider, or no official https endpoint to say where the key goes: no own key.
   if (unreadable || signIn !== "key" || entry.keys.length === 0 || !entry.endpoint.startsWith("https://")) return none;
+  // YAML has more ways to write one value than the line reader follows. So a YAML parser reads the file too, and both must agree.
+  const plain = plainYaml(yaml);
+  if (plain === null) return result(null, null, HERMES_UNREADABLE_LINE);
+  const again = readHermesModelLoose(plain);
   // A base_url in the model block moves the key, unless it is the provider's own endpoint (what `hermes model` writes).
-  if (named.bad || (named.baseUrl !== null && !ownEndpoint(named.baseUrl, entry.endpoint))) return none;
+  if (again.provider !== named.provider || [named, again].some(m => m.bad || (m.baseUrl !== null && !ownEndpoint(m.baseUrl, entry.endpoint)))) return none;
   // The endpoint variables of the environment Desktop passes move the key: not an official-endpoint key then.
   if (entry.baseUrls.some(name => (env[name] ?? "").trim())) return none;
   const managed = (env.HERMES_MANAGED_DIR ?? "").trim() || managedDefault;
@@ -164,12 +267,12 @@ export function readHermesOwn(env: Record<string, string | undefined> = process.
     const active = readFileSync(join(dir, "active_profile"), "utf8").trim();
     if (active && active !== "default") return none;
   } catch { /* no sticky profile */ }
-  if (/^secrets\s*:/m.test(yaml)) return none;
+  if ([yaml, plain].some(text => /^secrets\s*:/m.test(text))) return none;
   const values = new Map<string, string>();
   try {
     for (const raw of readFileSync(join(dir, ".env"), "utf8").split(/\r?\n/)) {
       // Hermes sends the key to the place these name: not an official-endpoint key then.
-      for (const base of entry.baseUrls) if (new RegExp("^\\s*(?:export\\s+)?" + base + "\\s*=\\s*\\S").test(raw)) return none;
+      for (const base of entry.baseUrls) if (new RegExp("^\\s*(?:export\\s+)?(['\"]?)" + base + "\\1\\s*=\\s*\\S").test(raw)) return none;
       const m = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$/.exec(raw);
       if (m) values.set(m[1]!, m[2]!.replace(/^(["'])(.*)\1$/, "$2"));
     }
@@ -177,7 +280,7 @@ export function readHermesOwn(env: Record<string, string | undefined> = process.
   // R18-1: `providers:` and the legacy `custom_providers:` can give the provider in use an endpoint of its own, which Hermes
   // uses instead of the built-in one: the key in `.env` then belongs to that host. R19-2: an entry that is switched off is
   // skipped by Hermes, except the one whose key is the provider's name exactly, which Hermes refuses.
-  const redirect = hermesRedirect(yaml, named.provider!, provider);
+  const redirect = [yaml, plain].map(text => hermesRedirect(text, named.provider!, provider)).find(verdict => verdict !== "clear") ?? "clear";
   if (redirect !== "clear") return result(null, null, redirect === "redirected" ? hermesOwnEndpointLine(entry.label)
     : redirect === "disabled" ? hermesOffLine(entry.label) : HERMES_UNREADABLE_LINE);
   // Hermes reads the first of its names that holds a value; that one must be a literal.
@@ -190,6 +293,26 @@ export function readHermesOwn(env: Record<string, string | undefined> = process.
 /** Back-compatible: the key of the provider the person's Hermes uses (null when none can be read). */
 export function readHermesKey(env: Record<string, string | undefined> = process.env, home = homedir(), managedDefault = "/etc/hermes"): string | null {
   return readHermesOwn(env, home, managedDefault).key;
+}
+
+/**
+ * The settings of config.yaml that say where a key goes, as a YAML parser reads them, written out again in the plainest
+ * form for the line readers here: one value a line, nothing by reference, and of two entries with one name the last, as
+ * Hermes takes it. Null when the file is no YAML, or refers to itself without end.
+ */
+function plainYaml(yaml: string): string | null {
+  let left = 50_000;
+  const copy = (value: unknown): unknown => {
+    if ((left -= 1) < 0) throw new Error("Too much to read.");
+    return Array.isArray(value) ? value.map(copy)
+      : mapping(value) && !(value instanceof Date) ? Object.fromEntries(Object.entries(value).map(([name, field]) => [name, copy(field)])) : value;
+  };
+  try {
+    const all = load(yaml, { json: true });
+    if (!mapping(all)) return "";
+    return dump(copy(Object.fromEntries(["model", "providers", "custom_providers", "secrets"].filter(name => Object.hasOwn(all, name)).map(name => [name, all[name]]))),
+      { noRefs: true, lineWidth: -1 });
+  } catch { return null; }
 }
 
 /**
@@ -257,7 +380,7 @@ function hermesReader(shell: SellerEnv): OwnKeyReader {
 
 /** Agents that keep an API key of their own on this computer, and the provider that key is for. */
 export type OwnKeyReader = { readonly provider: string; readonly label: string; read(): string | null;
-  /** Hermes only: why paid jobs cannot use the provider and model the person's agent uses (no known price), else null. */
+  /** Why paid jobs cannot use the provider and model the person's agent uses (no known price), else null. */
   unavailable?(): string | null;
   /** Hermes only: the words for the key the paste field asks for ("your DeepSeek API key"). */
   keyLabel?(): string;
@@ -265,7 +388,7 @@ export type OwnKeyReader = { readonly provider: string; readonly label: string; 
   wrap?(key: string): string | null;
   /** Waits for a pending read of the seller's shell (within its limit) and retries a failed one when due, then reads: the job path. */
   readAsync(): Promise<string | null> };
-export type OwnKeyId = "grok" | "hermes" | "opencode" | "opencode-go" | "pi-openai" | "pi-anthropic" | "pi-opencode" | "pi-opencode-go";
+export type OwnKeyId = "dsh" | "grok" | "hermes" | "opencode" | "opencode-go" | "pi-openai" | "pi-anthropic" | "pi-opencode" | "pi-opencode-go";
 /**
  * The readers see the seller's login-shell variables (Desktop's own win), once that read succeeded. Until then, and when it
  * failed, no agent whose key is in its own file has an own key. A variable that moves where the key goes means no own key.
@@ -288,6 +411,7 @@ export const ownKeyReaders = (shell: SellerEnv = sellerShellEnv): Partial<Record
     "pi-opencode-go": { provider: "OpenCode Go", label: "Pi", ...pi("opencode-go", MOVING_NAMES["pi-opencode"]) },
     grok: { provider: "xAI", label: "Grok Build", ...guarded(MOVING_NAMES.grok, env => readGrokKey(env)) },
     hermes: hermesReader(shell),
+    dsh: dshReader(shell),
     opencode: { provider: "OpenCode Zen", label: "OpenCode", ...oc("opencode") },
     "opencode-go": { provider: "OpenCode Go", label: "OpenCode", ...oc("opencode-go") },
   };

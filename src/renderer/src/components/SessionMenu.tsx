@@ -1,4 +1,3 @@
-import { exportSavedChat } from "../chatMarkdown.js";
 /**
  * The per-session options menu (rename, pin, fork, archive, delete) and the
  * small text prompt two of its items open. Shared by the sidebar rows and
@@ -7,6 +6,7 @@ import { exportSavedChat } from "../chatMarkdown.js";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { exportSavedChat } from "../chatMarkdown.js";
 import { timelineEnabled } from "../timeline.js";
 
 import { ChatDialog, ModalOverlay } from "./ModalOverlay.js";
@@ -120,11 +120,31 @@ function focusSessionMenuItem(
 
 type PromptState = "rename" | "group" | null;
 
+/**
+ * A chat row's title: its first line, whole. The chat look fades a long one out at the row's edge
+ * (look/lead.css) instead of cutting it with "…" (product decision, 2026-11-18); 120 characters is only a guard.
+ */
+function shortChatTitle(title: string): string {
+  const line = title.trim().split(/\r?\n/, 1)[0] ?? "";
+  return Array.from(line).slice(0, 120).join("");
+}
+
+export function sessionRowTitle(session: SessionInfo, meta: SessionMeta | undefined, compact: boolean) {
+  const fullTitle =
+    meta?.title !== undefined && !isLeakedPrefixTitle(meta.title)
+      ? displayTitle(meta.title)
+      : (compact && (session.title || session.objective)) || sessionLabel(session);
+  const label = compact ? shortChatTitle(fullTitle) : fullTitle;
+  return { fullTitle, label };
+}
+
 export function SessionMenu({
   session,
+  running,
   meta,
   anchor,
   trigger,
+  startRenaming,
   onMetaChange,
   onForkSession,
   onTerminateSession,
@@ -132,9 +152,11 @@ export function SessionMenu({
   onClose,
 }: {
   readonly session: SessionInfo;
+  readonly running: boolean;
   readonly meta: SessionMeta | undefined;
   readonly anchor: MenuAnchor;
   readonly trigger: HTMLElement;
+  readonly startRenaming?: boolean;
   readonly onMetaChange: (sessionId: string, patch: SessionMeta) => void;
   readonly onForkSession: (session: SessionInfo) => void;
   readonly onTerminateSession: (session: SessionInfo) => void;
@@ -142,20 +164,18 @@ export function SessionMenu({
   readonly onMove?: (session: SessionInfo, direction: -1 | 1) => void;
   readonly onClose: () => void;
 }): ReactNode {
-  const [prompt, setPrompt] = useState<PromptState>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [prompt, setPrompt] = useState<PromptState>(startRenaming ? "rename" : null);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const exportBusyRef = useRef(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const menuLabel =
-    meta?.title !== undefined && !isLeakedPrefixTitle(meta.title)
-      ? displayTitle(meta.title)
-      : sessionLabel(session);
+  const { label: menuLabel } = sessionRowTitle(session, meta, timelineEnabled());
 
   useEffect(() => {
-    if (prompt !== null) return;
+    if (prompt !== null || deleting) return;
     const focusFrame = window.requestAnimationFrame(() => {
       const menu = menuRef.current;
       if (menu !== null) focusSessionMenuItem(menu, "first");
@@ -223,7 +243,7 @@ export function SessionMenu({
       window.removeEventListener("blur", dismiss);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [prompt, trigger]);
+  }, [prompt, deleting, trigger]);
 
   const estimatedMenuHeight = onMove === undefined ? 272 : 328;
   const position =
@@ -245,7 +265,7 @@ export function SessionMenu({
 
   return (
     <>
-      {prompt === null &&
+      {prompt === null && !deleting &&
         createPortal(
           <div
             className="session-menu session-actions-menu"
@@ -370,11 +390,14 @@ export function SessionMenu({
               className="cwd-menu-item session-menu-action"
               type="button"
               role="menuitem"
-              onClick={() => {
+              onClick={(event) => {
                 onMetaChange(session.sessionId, {
                   archived: meta?.archived !== true,
                 });
                 onClose();
+                // The row is gone. A key press goes on at Undo, whose countdown waits while it has the focus.
+                if (!event.detail && meta?.archived !== true) window.requestAnimationFrame(() =>
+                  document.querySelector<HTMLElement>(".archive-undo-button")?.focus());
               }}
             >
               <ArchiveIcon />
@@ -386,8 +409,7 @@ export function SessionMenu({
               type="button"
               role="menuitem"
               onClick={() => {
-                onTerminateSession(session);
-                onClose();
+                setDeleting(true);
               }}
             >
               <TrashIcon />
@@ -397,6 +419,22 @@ export function SessionMenu({
           document.body,
         )}
 
+      {deleting && <ChatDialog label="Delete chat?" className="routine-confirm" onClose={() => {
+        onClose(); window.requestAnimationFrame(() => trigger.focus());
+      }}>
+        <div onClick={event => event.stopPropagation()}>
+          <h2>Delete chat?</h2>
+          <p>“{menuLabel}” will be deleted. This cannot be undone.{running ? " Its running turn will stop." : ""}</p>
+          <div className="routine-form-actions">
+            <button autoFocus className="routine-button" onClick={() => {
+              onClose(); window.requestAnimationFrame(() => trigger.focus());
+            }}>Keep</button>
+            <button className="routine-button routine-delete" onClick={() => {
+              onTerminateSession(session); onClose();
+            }}>Delete</button>
+          </div>
+        </div>
+      </ChatDialog>}
       {prompt !== null && (
         <TextPrompt
           title={prompt === "rename" ? "Rename session" : "Move to group"}
@@ -424,7 +462,7 @@ export function SessionMenu({
           onClose={() => {
             setPrompt(null);
             onClose();
-            if (timelineEnabled()) window.requestAnimationFrame(() => trigger.focus());
+            if (startRenaming || timelineEnabled()) window.requestAnimationFrame(() => trigger.focus());
           }}
         />
       )}

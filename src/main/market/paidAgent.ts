@@ -44,7 +44,11 @@ function renewalCode(error: unknown): RoomLoginCode {
   return "not-renewed";
 }
 
+// Only this selection marker is sealed. A dsh key is never passed to the sealer or the login cache.
+const DSH_MARKER = JSON.stringify({ kind: "own-key", agent: "dsh" });
 export const PAID_AGENT_FILE = ".paid-agent.json";
+/** The pasted keys kept for agents chosen before, one file each. */
+export const SAVED_ROOM_LOGINS = ".paid-room-logins";
 export const ROOM_AGENT_ONLY = "room-agent";
 export const validRoomToken = (v: unknown): v is string =>
   typeof v === "string" && /^[A-Za-z0-9._~-]{16,8192}$/.test(v);
@@ -280,6 +284,19 @@ function markerSubject(value: unknown, harness: HostLoginId): string | null | un
   if (harness === "claude") return isClaudeAccountId(marker.subject) ? marker.subject : null;
   return typeof marker.subject === "string" && marker.subject.length > 0 ? marker.subject : undefined;
 }
+/** Whether `value` is what this saved choice says it holds: its agent's marker, or the token its tag was made from. */
+export function slotHolds(folder: string, slot: { readonly agent?: unknown; readonly tag?: unknown }, value: string): boolean {
+  const { agent, tag } = slot;
+  if (!isPaidRoomAgent(agent)) return false;
+  if (agent === "dsh") return value === DSH_MARKER;
+  try {
+    const harness = hostHarnessOf(agent);
+    if (harness) return markerSubject(JSON.parse(value), harness) !== undefined;
+    const token: unknown = agent === "codex-api" ? value : (JSON.parse(value) as { token?: unknown }).token;
+    // A choice saved before there were tags has none.
+    return validRoomToken(token) && (tag === undefined || tag === tokenTag(folder, token, agent));
+  } catch { return false; }
+}
 export type HostLogins = Partial<Record<HostLoginId, HostLogin>>;
 
 /** An agent's own API key on this computer, read when a job starts. */
@@ -305,9 +322,13 @@ function within<T>(work: Promise<T>, waitMs: number): Promise<T> {
 }
 
 export function paidAgentStore(folder: string, sealer: SecretSealer, logins: HostLogins = {}, ownKeys: OwnKeys = {},
-  options: { readonly doorRenewalWaitMs?: number } = {}) {
+  options: {
+    readonly doorRenewalWaitMs?: number;
+    /** When the sealer may be used first (Electron's ready event). Without it, at once. */
+    readonly ready?: Promise<unknown>;
+  } = {}) {
   const path = join(folder, PAID_AGENT_FILE);
-  const savedKeys = join(folder, ".paid-room-logins");
+  const savedKeys = join(folder, SAVED_ROOM_LOGINS);
   const active = new Map<Socket, { version: string; epoch: string; closed: Promise<void> }>();
   function revokeStale() {
     const closing: Promise<void>[] = [];
@@ -354,7 +375,7 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
   let lastLogin: { harness: HostLoginId; cred: HostLoginCredential; version: string } | undefined;
   // Why the room got no login the last time it asked, for Settings > Market (`loginProblem`). Kept in memory only: the
   // room's check keeps the same line for Settings, Home and Open jobs across restarts (`keepRoomCheckResult`).
-  let problem: { version: string | undefined; reason: RoomLoginReason; until?: number } | null = null;
+  let problem: { version: string | undefined; sealed?: string; reason: RoomLoginReason; until?: number } | null = null;
   function readMarkerSubject(slot: ReturnType<typeof storedSlot>, harness: HostLoginId) {
     return markerSubject(JSON.parse(sealer.decryptString(Buffer.from(slot.sealed, "base64"))), harness);
   }
@@ -382,12 +403,18 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
     // A marker made from a login in a private home that was just deleted is a login of nobody now.
     const fromPrivateHome = hadPrivateHomes && (slot.id === "codex-plan" || slot.id === businessAgent);
     if (!harness && !fromPrivateHome) return;
-    if (harness && !fromPrivateHome) try { if (readMarkerSubject(slot, harness) !== undefined) return; } catch { /* a pasted token is not a marker */ }
+    // One that does not open says nothing about what it holds, so the choice stays. With another key it can also open
+    // to noise. 0.1.38 took both for a pasted token and deleted the person's choice (issue 56).
+    let value: string;
+    try { value = sealer.decryptString(Buffer.from(slot.sealed, "base64")); } catch { return; }
+    if (!/^[\x20-\x7e]+$/.test(value)) return;
+    if (harness && !fromPrivateHome) try { if (markerSubject(JSON.parse(value), harness) !== undefined) return; } catch { /* a pasted token is not a marker */ }
     writeFileSync(clearing,"",{mode:0o600,flush:true});
     syncFolder(folder);
     finishClear();
   }
-  dropLegacySlot();
+  if (options.ready === undefined) dropLegacySlot();
+  else void options.ready.then(dropLegacySlot).catch(() => { /* the next start tries again */ });
   // A login belongs to one harness. Another choice only stops AgenC using the others: nothing of the agents' own files is touched.
   function dropHomesExcept(keep?: HostLoginId) {
     const dropped = (["claude","codex","agy"] as const).filter(id => id !== keep);
@@ -418,7 +445,7 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
       (saved.id !== businessAgent || (typeof saved.validUntil === "number" && readBusinessGrant(pair.token)?.expires === saved.validUntil)) ? pair.token : null;
   }
   function savedToken(agent: PaidRoomAgent) {
-    if (agent === "codex-api" || hostHarnessOf(agent) || !sealer.isEncryptionAvailable()) return null;
+    if (agent === "dsh" || agent === "codex-api" || hostHarnessOf(agent) || !sealer.isEncryptionAvailable()) return null;
     try {
       const slot = storedSlot(folder, join(savedKeys, agent));
       // An own key is never reused from the cache: it is read again from the agent's own entry.
@@ -446,6 +473,8 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
     try {
       const saved = storedSlot(folder);
       const {version} = saved;
+      // dsh keys are supplied by freshLogin only, including after a restart.
+      if (saved.id === "dsh") return { id: saved.id, version, token: null };
       let token = null;
       const harness = hostHarnessOf(saved.id);
       if (harness) {
@@ -481,7 +510,7 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
       const version = rotatedVersion ?? randomBytes(32).toString("hex");
       // Settings checked the selected account. A later rotation checks it again before this write.
       const verifiedClaudeTag = agent === "claude-code" ? tag : undefined;
-      writeFileSync(temp, JSON.stringify({ agent, sealed, version, tag, verifiedClaudeTag }), { mode: 0o600, flag: "wx", flush: true });
+      writeFileSync(temp, JSON.stringify({ agent, sealed, version, tag, verifiedClaudeTag, ...(agent === "dsh" && { source: "own" }) }), { mode: 0o600, flag: "wx", flush: true });
       if (agent === "claude-code") rmSync(join(folder, admissionFile), { force: true });
       if (!rotatedVersion) advanceEpoch(folder);
       renameSync(temp, path);
@@ -561,6 +590,24 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
       return line.length > 0 && line.length < 300 ? line : null;
     } catch { return null; }
   }
+  // The earning view polls this too: one opening for each saved text.
+  let checkedSlot: { sealed: string; locked: boolean } | undefined;
+  /**
+   * The saved choice is there and secure storage works, but what the choice holds does not open: another key sealed it
+   * (issue 56). An agent's own key is no such case: it is read again from the agent when a job asks (`freshLogin`).
+   */
+  function locked(): boolean {
+    let slot;
+    try { slot = storedSlot(folder); } catch { return false; }
+    if ((slot.source === "own" && slot.id !== "dsh") || !sealer.isEncryptionAvailable()) return false;
+    if (slot.sealed !== checkedSlot?.sealed) {
+      let holds = false;
+      try { holds = slotHolds(folder, { agent: slot.id, tag: slot.tag }, sealer.decryptString(Buffer.from(slot.sealed, "base64"))); }
+      catch { /* it does not open */ }
+      checkedSlot = { sealed: slot.sealed, locked: !holds };
+    }
+    return checkedSlot.locked;
+  }
   /** True when this agent's saved own login was refused and only a new sign-in clears it. */
   function refusedHost(agent: PaidRoomAgent) {
     try {
@@ -582,6 +629,22 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
     try { slot = storedSlot(folder); } catch { return roomLogin(); }
     const harness = hostHarnessOf(slot.id);
     if (harness && logins[harness]) return freshHost(slot, harness, lifetimeMs);
+    if (slot.id === "dsh") {
+      const { id, version } = slot;
+      if (!ownMarked(slot) || !sealer.isEncryptionAvailable() ||
+          sealer.decryptString(Buffer.from(slot.sealed, "base64")) !== DSH_MARKER) return roomLogin();
+      const epoch = paidSelectionEpoch(folder);
+      const key = await ownKeys.dsh?.();
+      if (!validRoomToken(key)) throw new RoomLoginProblem("No dsh key.", "no-key");
+      if (!chosen(version) || paidSelectionEpoch(folder) !== epoch)
+        throw new RoomLoginProblem("The login changed while it was read.", "unknown");
+      if (!paidTokenMatches(folder, version, key)) {
+        // A rotation invalidates any admission or lease for the former key.
+        await methods.saveOwn(id, key);
+        throw new RoomLoginProblem("The dsh login changed. Try again.", "unknown");
+      }
+      return { id, version, token: paidLoginCurrent(folder, version, epoch) ? key : null };
+    }
     const own = ownKeys[slot.id];
     // Only a key that was saved from the agent's own entry follows that entry. A pasted key is the seller's own paste.
     if (own && ownMarked(slot)) {
@@ -686,9 +749,12 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
   }
   /** Why a login that was read gave no token: a refused own login asks for its sign-in (or says Settings says why), a pasted one for a new one. */
   function refusedCode(agent: PaidRoomAgent): RoomLoginCode {
+    if (agent === "dsh") return "sign-in";
     if (hostHarnessOf(agent) || agent === businessAgent) return refusedLine(agent) === null ? "sign-in" : "refused";
     return isOwnKey(agent) ? "unknown" : "replace";
   }
+  /** Desktop's own storage is why there is no login: it cannot be used now, or what the choice holds does not open. */
+  const storageFails = (): boolean => !sealer.isEncryptionAvailable() || locked();
   /**
    * What the key door hands a room (`serveJobKeys`): the login, or none with why as one code of the closed set
    * (`RoomLoginReason`), never an error the door would turn into a bare refusal and never words read from a file.
@@ -714,15 +780,16 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
         problem = null;
         return check && login ? { id: login.id, version: login.version, ready: true, token: null } : login;
       }
-      const reason: RoomLoginReason = { code: login.version === undefined ? "unknown" : refusedCode(login.id), agent: login.id };
-      problem = { version: login.version, reason };
+      const reason: RoomLoginReason = { code: storageFails() ? "storage" : login.version === undefined ? "unknown" : refusedCode(login.id), agent: login.id };
+      problem = { version: login.version, sealed: slot?.sealed, reason };
       return { ...login, reason };
     } catch (error) {
       const id = slot?.id ?? "claude-code";
       const known = error instanceof RoomLoginProblem;
-      const code: RoomLoginCode = known ? error.code : error instanceof RenewalNotRun ? "wait" : "unknown";
+      const code: RoomLoginCode = known && error.code !== "unknown" ? error.code : error instanceof RenewalNotRun ? "wait"
+        : slot && storageFails() ? "storage" : "unknown";
       const reason: RoomLoginReason = { code, agent: id, ...(known && error.until !== undefined && { at: error.until }) };
-      problem = { version: slot?.version, reason, ...(code === "wait" && { until: (known ? error.until : undefined) ?? Date.now() }) };
+      problem = { version: slot?.version, sealed: slot?.sealed, reason, ...(code === "wait" && { until: (known ? error.until : undefined) ?? Date.now() }) };
       return { id, ...(slot && { version: slot.version }), token: null, reason };
     }
   }
@@ -732,7 +799,8 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
     if (known === null) return null;
     let slot;
     try { slot = storedSlot(folder); } catch { return null; }
-    if (known.version !== undefined && slot.version !== known.version) return null;
+    // Sealed again, it is a login that opened or was renewed since.
+    if (known.version !== undefined && (slot.version !== known.version || slot.sealed !== known.sealed)) return null;
     // A wait ends by itself once the agent's own program renews the login (or tries again): the next check gets it.
     if (known.until !== undefined && Date.now() >= known.until + 60_000) return null;
     return roomLoginWords(known.reason);
@@ -751,9 +819,15 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
   const methods = {
     choice,
     hasSaved: (id: PaidRoomAgent) => !!savedToken(id),
-    saveHost, hostSession, freshLogin, doorLogin, loginProblem, renewHost, refusedHost, refusedLine, savedBusinessProject,
-    /** Saves the agent's own key and remembers that this generation follows the agent's own entry. */
-    saveOwn(agent: PaidRoomAgent, key: string) { return methods.save(agent, key, "own"); },
+    saveHost, hostSession, freshLogin, doorLogin, loginProblem, locked, renewHost, refusedHost, refusedLine, savedBusinessProject,
+    /** Follow the agent's own entry. For dsh, persist only a selection and the salted admission tag. */
+    saveOwn(agent: PaidRoomAgent, key: string) {
+      if (agent !== "dsh") return methods.save(agent, key, "own");
+      if (!validRoomToken(key) || !ownKeys.dsh) throw new Error("Check your dsh login.");
+      problem = null;
+      dropHomesExcept();
+      return writeSlot(agent, DSH_MARKER, key, undefined, true);
+    },
     isOwnKey,
     savePlan: (cred: HostLoginCredential) => saveHost("codex-plan", cred),
     planSession: () => hostSession("codex-plan"),
@@ -765,6 +839,7 @@ export function paidAgentStore(folder: string, sealer: SecretSealer, logins: Hos
     },
     credential: () => roomLogin()?.token ?? null,
     save(agent: unknown, token: unknown, source?: "own") {
+      if (agent === "dsh") throw new Error("Paid jobs use your dsh login.");
       problem = null;
       if (agent === "core") {
         if (existsSync(folder)) {

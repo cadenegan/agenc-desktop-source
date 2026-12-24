@@ -42,12 +42,14 @@ const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function setup(storePath: string | null = null, extra: { timeline?: boolean; openInCli?: OpenInCli; history?: OutsideHistoryTurn[][]; catalog?: OutsideModelCatalog;
+  dshLogin?: (signedIn: boolean) => void;
   signInChanged?: (harness: string) => void } = {}) {
   const pushed: IpcEvent[] = [];
   const engines: FakeEngine[] = [];
   const made: Array<{ harness: string; agentSessionId: string | null }> = [];
   const host = new OutsideChatHost({ push: event => pushed.push(event), storePath, timeline: extra.timeline ?? false,
     ...(extra.openInCli !== undefined ? { openInCli: extra.openInCli } : {}),
+    ...(extra.dshLogin && { dshLogin: extra.dshLogin }),
     ...(extra.signInChanged !== undefined ? { signInChanged: extra.signInChanged } : {}),
     engine: chat => {
       made.push(chat);
@@ -65,6 +67,50 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 const prompt = (sessionId: string, content: string, n = 1) => ({ sessionId, content, operationId: `op-${n}`, clientMessageId: `cm-${n}` });
 
 describe("outside chat host", () => {
+  it("keeps the no an agent got, not the yes it could not be given", async () => {
+    for (const [options, outcome] of [
+      [[{ optionId: "always", kind: "allow_always" }, { optionId: "no", kind: "reject_once" }], { outcome: "selected", optionId: "no" }],
+      [[{ optionId: "always", kind: "allow_always" }], { outcome: "cancelled" }],
+    ] as const) {
+      const pushed: IpcEvent[] = [];
+      const proc = new FakeProcess((message, process) => {
+        if (message.method === "initialize") process.emit({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        if (message.method === "session/new") process.emit({ jsonrpc: "2.0", id: message.id, result: { sessionId: "s1" } });
+        if (message.method === "session/prompt") process.emit({ jsonrpc: "2.0", id: 5, method: "session/request_permission",
+          params: { sessionId: "s1", toolCall: { toolCallId: "c1", title: "Edit a.ts" }, options } });
+      });
+      const host = new OutsideChatHost({ push: event => pushed.push(event), storePath: null, timeline: true,
+        engine: () => new AcpEngine({ harness: "grok", label: "Grok Build", cwd: "/work/project", clientVersion: "0.0.0", timeline: true,
+          spawn: async () => ({ process: proc, mcpServers: [] }) }) });
+      const { sessionId } = host.create({ harness: "grok", cwd: "/work/project" });
+      await host.prompt(prompt(sessionId, "edit"));
+      await flush();
+      const card = pushed.flatMap(event => event.kind === "permission-request" ? [event.permission] : [])[0]!;
+      expect(card).toMatchObject({ cannotAllow: true, reason: "Grok Build offers no way to allow this only once, so it cannot be allowed here." });
+      host.respondPermission(card.pendingId, { behavior: "allow", scope: "once" });
+      expect(proc.written.at(-1)).toEqual({ jsonrpc: "2.0", id: 5, result: { outcome } });
+      expect(pushed.filter(event => event.kind === "permission-resolved")).toMatchObject([{ decision: { behavior: "deny" } }]);
+      expect(host.turns(sessionId)[0]!.parts.filter(part => part.type === "ask")).toMatchObject([{ state: "answered", answer: "deny" }]);
+      await host.dispose();
+    }
+  });
+
+  it("keeps no answer when the agent no longer waited for it", async () => {
+    const { host, pushed, engines } = setup(null, { timeline: true });
+    const { sessionId } = host.create({ harness: "grok", cwd: "/work/project" });
+    await host.prompt(prompt(sessionId, "edit"));
+    engines[0]!.emit({ type: "permission", askId: "a1", toolName: "edit" });
+    engines[0]!.answer = () => false;
+    const card = pushed.flatMap(event => event.kind === "permission-request" ? [event.permission] : [])[0]!;
+    expect(host.respondPermission(card.pendingId, { behavior: "allow", scope: "once" })).toBe(false);
+    const [resolved] = pushed.flatMap(event => event.kind === "permission-resolved" ? [event.decision] : []);
+    expect(askEndedWithoutAnswer(resolved!)).toBe(true);
+    const [part] = host.turns(sessionId)[0]!.parts.filter(entry => entry.type === "ask");
+    expect(part).toMatchObject({ state: "expired" });
+    expect(part).not.toHaveProperty("answer");
+    await host.dispose();
+  });
+
   it("keeps Claude mode and response detail with the selected chat", async () => {
     const engine = new FakeEngine("claude-code");
     const host = new OutsideChatHost({ timeline: true, storePath: null, push: () => {}, engine: () => engine });
@@ -107,6 +153,70 @@ describe("outside chat host", () => {
     const asks = pushed.flatMap(event => event.kind === "permission-request" ? [event.permission] : []);
     expect(asks.map(ask => ask.fileWritePreview?.kind ?? ask.existingWriteTarget)).toEqual(["missing", true, undefined, undefined]);
     expect(asks.map(ask => ask.allowsChatScope)).toEqual([true, true, undefined, undefined]);
+  });
+
+  it("reports a dsh login after a completed prompt and clears it on a missing login", async () => {
+    const states: boolean[] = [];
+    const { host, engines } = setup(null, { timeline: true, dshLogin: value => states.push(value) });
+    const { sessionId } = host.create({ harness: "dsh", cwd: "/work/project" });
+    await host.prompt(prompt(sessionId, "hello"));
+    expect(states).toEqual([]);
+    engines[0]!.emit({ type: "turn_completed", turnId: "a", status: "completed" });
+    await host.prompt(prompt(sessionId, "hello again", 2));
+    engines[0]!.emit({ type: "turn_completed", turnId: "b", status: "failed", authRequired: true });
+    expect(states).toEqual([true, false]);
+  });
+
+  it("starts a fresh dsh session when the preset changes, even after restart and undo", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-mode-"));
+    dirs.push(dir);
+    const file = join(dir, "sessions.json");
+    const { host, engines } = setup(file, { timeline: true });
+    const { sessionId } = host.create({ harness: "dsh", cwd: dir, permissionMode: "bypassPermissions" });
+    await host.prompt(prompt(sessionId, "Review the cart"));
+    const first = engines[0]!;
+    first.emit({ type: "session", agentSessionId: "bypass" });
+    expect(host.setPermissionMode({ sessionId, mode: "default" }).applied).toBe(false);
+    first.emit({ type: "turn_completed", turnId: "x", status: "completed" });
+    await flush();
+    expect(host.setPermissionMode({ sessionId, mode: "plan" }).applied).toBe(false);
+    expect(host.setPermissionMode({ sessionId, mode: "bypassPermissions" }).applied).toBe(true);
+    expect(first.stopped).toBe(0);
+    expect((await host.rewind(sessionId, "cm-1")).ok).toBe(true);
+    await host.dispose();
+    const restored = setup(file, { timeline: true });
+    expect(restored.host.setPermissionMode({ sessionId, mode: "default" }).applied).toBe(true);
+    expect((await restored.host.undoRewind(sessionId)).ok).toBe(true);
+    await restored.host.prompt(prompt(sessionId, "And the totals?", 2));
+    expect(restored.made[0]?.agentSessionId).toBeNull();
+    const second = restored.engines[0]!;
+    expect(second.sent[0]).toContain("Review the cart");
+    second.emit({ type: "session", agentSessionId: "ask" });
+    second.emit({ type: "turn_completed", turnId: "y", status: "completed" });
+    await flush();
+    expect(restored.host.setPermissionMode({ sessionId, mode: "acceptEdits" }).applied).toBe(true);
+    expect(second.stopped).toBe(1);
+    await restored.host.prompt(prompt(sessionId, "Fix it", 3));
+    expect(restored.made[1]?.agentSessionId).toBeNull();
+    expect(restored.engines[1]!.sent[0]).toContain("And the totals?");
+    await restored.host.dispose();
+  });
+
+  it("does not restore dsh Full access with the permission control switched off", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-layout-"));
+    dirs.push(dir);
+    const file = join(dir, "sessions.json");
+    const { host, engines } = setup(file, { timeline: true });
+    const { sessionId } = host.create({ harness: "dsh", cwd: dir, permissionMode: "bypassPermissions" });
+    await host.prompt(prompt(sessionId, "Review the cart"));
+    engines[0]!.emit({ type: "session", agentSessionId: "bypass" });
+    engines[0]!.emit({ type: "turn_completed", turnId: "x", status: "completed" });
+    await host.dispose();
+    const legacy = setup(file);
+    await legacy.host.prompt(prompt(sessionId, "Next", 2));
+    expect(legacy.made[0]?.agentSessionId).toBeNull();
+    expect(legacy.engines[0]!.sent[0]).toContain("Review the cart");
+    await legacy.host.dispose();
   });
 
   it("restores the last idle Codex mode and holds it throughout a turn", async () => {
@@ -356,6 +466,16 @@ describe("outside chat host", () => {
     expect(results).toHaveLength(1);
     expect(host.turns(sessionId).map(turn => turn.end)).toEqual([expect.objectContaining({ state: "failed", message: "Claude Code stopped: first" })]);
     expect(host.transcript(sessionId).turnResults).toHaveLength(1);
+  });
+
+  it("shows and keeps an agent's own error text without the key in it", async () => {
+    const { host, engines, pushed } = setup(null, { timeline: true });
+    const { sessionId } = host.create({ harness: "opencode", cwd: "/p" });
+    void host.prompt(prompt(sessionId, "go"));
+    await flush();
+    engines[0]!.emit({ type: "turn_completed", turnId: "t", status: "failed", error: "401 Incorrect API key provided: sk-1234567890abcdefghijkl" });
+    expect(pushed.find(event => event.kind === "turn-error")).toMatchObject({ message: "401 Incorrect API key provided: [redacted]" });
+    expect(host.turns(sessionId).map(turn => turn.end)).toEqual([expect.objectContaining({ state: "failed", message: "401 Incorrect API key provided: [redacted]" })]);
   });
 
   it("keeps chats across restarts in a private file and continues the CLI's own session", async () => {

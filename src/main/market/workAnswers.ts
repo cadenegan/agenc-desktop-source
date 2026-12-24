@@ -30,9 +30,12 @@ const MOST = 200;
  * rt16-a bug 2: after the person's yes on a Take card, the same DeepSeek turn
  * asked to write sea.txt in the chat's folder with its own sentence, while the
  * job room made the real result. A taken job is the room's to do.
+ *
+ * Its one exception (0.1.37): a room has no internet, so a job that needs a pull
+ * request can only be done outside it, and only when the person asks for that.
  */
 export const ROOM_DOES_THE_JOB =
-  "A taken job is done by the job room, not by you: the room makes the result, and it comes back to this chat as a Submit card for the person to answer. Do not do the job yourself: never write files, run commands or send your own result for it. Tell the person the room is working on it and that its Submit card will show here.";
+  "The job room does the work. Tell the person its Submit card will appear under Waiting for you in Market when the result is ready. Do not do the job yourself. Never write files, run commands or send your own result for it. The one exception is a user who asks you to do that job here: a job room has no internet, so it cannot open a pull request or a web page. Then do the work and call market_work with action submit and the whole delivery in text.";
 
 /**
  * rt16-a bug 3: asked only to find paid work, the agent raised a Take card on
@@ -43,7 +46,7 @@ export const TAKE_ONLY_WHEN_ASKED =
 
 const DONE_WORDS: Record<string, string> = {
   claim: `The person approved it: the job is taken. ${ROOM_DOES_THE_JOB} List again to see the held job.`,
-  submit: "The person approved it: the room result was submitted.",
+  submit: "The person approved it: the result was submitted.",
   release: "The person approved it: the job was given back.",
   setup: "The person approved it: the agent is set up to take work.",
 };
@@ -69,6 +72,14 @@ export class WorkAnswers {
     while (this.#asked.size > MOST) this.#asked.delete(this.#asked.keys().next().value!);
   }
 
+  /** Keep the chat's question, with the new figures and only the new id able to answer it. */
+  replace(id: string, next: string, expiresAt: number, figures?: string): void {
+    const entry = this.#asked.get(id);
+    if (!entry || entry.answer) return;
+    this.#asked.delete(id);
+    this.asked(next, entry.agentId, entry.action, entry.what, expiresAt, figures);
+  }
+
   /** The person answered the card `id` (on the card in its chat or in Market). */
   answered(id: unknown, approve: boolean, failure?: string): void {
     if (typeof id !== "string") return;
@@ -77,6 +88,7 @@ export class WorkAnswers {
     while (this.#outcomes.size > MOST) this.#outcomes.delete(this.#outcomes.keys().next().value!);
     const entry = this.#asked.get(id);
     if (entry === undefined) return;
+    entry.told = false;
     if (failure !== undefined) entry.answer = { kind: "failed", words: `The person said yes, and it did not go through: ${failure}` };
     else entry.answer = approve
       ? { kind: "approved", words: `${DONE_WORDS[entry.action] ?? "The person approved it."}${entry.figures ? ` ${entry.figures.replace(/^Its card says: Moves /, "What moved: ")}` : ""}` }
@@ -97,14 +109,14 @@ export class WorkAnswers {
       if (entry.answer !== undefined) {
         out.push({ card: entry.what, outcome: entry.answer.kind, message: entry.answer.words });
         entry.told = true;
-      } else if (entry.expiresAt !== null && now > entry.expiresAt) {
-        out.push({ card: entry.what, outcome: "lapsed", message: "Nobody answered it in time. Nothing was done; ask again for a new card." });
-        this.#asked.delete(id);
+      } else if (entry.expiresAt !== null && now >= entry.expiresAt) {
+        out.push({ card: entry.what, outcome: "lapsed", message: "The price lapsed. Tell the person to check the card in Market." });
+        entry.told = true;
       } else {
-        out.push({ card: entry.what, outcome: "waiting", message: "The person has not answered its card in this chat yet; the card shows what happens when they do." });
+        out.push({ card: entry.what, outcome: "waiting", message: "The person has not answered its card yet. It is under Waiting for you in Market." });
       }
     }
-    for (const [id, entry] of this.#asked) if (entry.told) this.#asked.delete(id);
+    for (const [id, entry] of this.#asked) if (entry.told && entry.answer) this.#asked.delete(id);
     return out;
   }
 }
@@ -114,17 +126,7 @@ export const workAnswers = new WorkAnswers();
 
 /** The sentence every worker card's tool answer ends with. */
 export const WORK_CARD_WORDS =
-  "Its card is in this chat: the person answers it there (also in Market), and the card shows what happens. Nothing happens before they do. If the person asks later what became of it, market_work with action list says: approved, declined or what went wrong.";
-
-/**
- * A give-back card's sentence. Mainnet 12-01 read "the release card is in this chat" against a card seen only
- * under Market's Waiting for you, from captures of a window in the background, which do not repaint. QA 0.1.21
- * drew it: a release quote is noted for the chat that asked exactly as a claim's is (`notingChatCards`), and the
- * card shows in that chat under the turn that asked, as a Take job card does. So its words say both places
- * plainly, never "when the chat shows it".
- */
-export const RELEASE_CARD_WORDS =
-  "Its card is in this chat and under Waiting for you in Market: the person answers it in either place, and the card shows what happens. Nothing happens before they do. If the person asks later what became of it, market_work with action list says: approved, declined or what went wrong.";
+  "Tell the person they can review the card under Waiting for you in Market. Nothing happens before their approval. If they ask later, market_work with action list says what happened.";
 
 /** The owner's `work.decide` went through the host: note what became of that card. */
 export function noteWorkAnswer(params: unknown, answer: { readonly ok: boolean; readonly error?: { readonly message?: string } }, book: WorkAnswers = workAnswers): void {

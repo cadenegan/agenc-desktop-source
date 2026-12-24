@@ -1,14 +1,15 @@
+import { shownWords } from "../../../../shared/strangersWords.js";
 import { useState } from "react";
 import type { ContestAction, ContestEntry, ContestReceipt, JobResult, JobView, Money } from "../../../../vendor/agenc-wallet/types.js";
-import { marketCall, marketDollars, useNow } from "../../market.js";
+import { marketCall, marketDollars, readWholeDelivery, shownDelivery, useNow } from "../../market.js";
+import { amountKey, useCurrentQuote, useQuoteChanges } from "./quoteChanges.js";
 import { whenWords } from "./JobTerms.js";
-import { ActionError, openWebAddress, useAction } from "./parts.js";
+import { useFundingScope, type ReviewPayer } from "./reviewMoney.js";
+import { ActionError, add, openWebAddress, useAction } from "./parts.js";
 import { DeliveryAddresses, DeliveryText } from "./DeliveryText.js";
-import { MissingDeliveryFiles, type CheckedDeliveryFiles } from "./MissingDeliveryFiles.js";
+import { MissingDeliveryFiles, missingFromDelivery, needsUnnamedFile, type CheckedDeliveryFiles } from "./MissingDeliveryFiles.js";
+import { isKeptDelivery, isWebAddress, OWN_ADDRESS, shownAddress } from "./webAddress.js";
 import { capital, contestDollars, contestExact, contestPartyWords, entrantWords, type WalletNames } from "./contestWords.js";
-
-/** A web address the browser may open; anything else (agenc://) is written out behind Details. */
-const WEB = /^https:\/\/[^\s]+$/i;
 
 const labels = { winner: "Choose winner", reject: "Reject entry", release: "Release share", cancel: "Cancel contest", reclaim: "Recover claim", cleanup: "Collect deposits" };
 const outcomes = { submitted: "Submitted", rejected: "Rejected", winner: "Winner", released: "Share released", closed: "Closed on the marketplace" };
@@ -17,15 +18,23 @@ function amount(value: Money) {
   return `${marketDollars(value) ?? "Price unavailable"} (${value.lamports} lamports)`;
 }
 
-function Entry({ entry, jobId, acceptance, live, release, busy, draft, names }: {
+function incomplete(entry: ContestEntry & CheckedDeliveryFiles, acceptance: readonly string[] | undefined, full?: JobResult) {
+  return entry.fileCheckUnavailable || !!(entry.missingRequiredFiles ??
+    missingFromDelivery(acceptance, full?.files ?? (entry.textTruncated ? undefined : entry.files))).length;
+}
+
+function Entry({ entry, jobId, acceptance, live, release, busy, draft, names, full, show, held }: {
+  full: JobResult | undefined; show: (result: JobResult) => void; held: boolean;
   entry: ContestEntry & CheckedDeliveryFiles; jobId: string; acceptance: readonly string[] | undefined;
   live: number; release: boolean; busy: boolean; names: WalletNames;
   draft: (entry: ContestEntry, action: ContestAction, reason?: string) => void;
 }) {
   const [reason, setReason] = useState("");
-  const [full, setFull] = useState<JobResult | null>(null);
+  const missing = incomplete(entry, acceptance, full);
   const text = full?.text ?? entry.text;
   const uri = full?.uri ?? entry.uri;
+  // A web address the browser may open; anything else (agenc://) is written out behind Details.
+  const opens = !!uri && isWebAddress(uri);
   const files = full?.files ?? entry.files ?? [];
   const read = useAction(() => {});
   const pending = entry.status === "submitted";
@@ -35,32 +44,37 @@ function Entry({ entry, jobId, acceptance, live, release, busy, draft, names }: 
     <p>Entry from {entrantWords(entry, names)}</p>
     {pending && <MissingDeliveryFiles acceptance={acceptance} checked={entry}
       files={full?.verified ? full.files : entry.textTruncated ? undefined : entry.files} />}
-    {/* rt13-a 3: an entry reads as plain text, the way a delivery does; an agenc:// address behind Details. */}
-    {text ? <DeliveryText text={text} also={uri && !WEB.test(uri) ? [uri] : []} /> : <p>No hosted text available.</p>}
+    {pending && entry.fileCheckUnavailable && release && <p>Only shares remain. You cannot reject entries or ask for changes.</p>}
+    {pending && release && missing && !entry.fileCheckUnavailable && <p className="market-warn">
+      Selection ended. You cannot reject the entry or ask for changes. Checking again cannot add an omitted file.
+      Only shares remain. Market cannot release this share. Contact support with job {jobId} and entry {entry.id}.
+    </p>}
+    {text ? <DeliveryText text={text} also={uri && !opens ? [uri] : []} /> : <p>No hosted text available.</p>}
     {!full && (entry.textTruncated || (!text && !uri && !files.length)) && <button type="button" className="market-link" disabled={read.busy}
-      onClick={() => void read.run(async () => setFull((await marketCall("jobs.delivery", { jobId, entryId: entry.id })).result))}>Read full entry</button>}
-    {uri && WEB.test(uri) && <button type="button" className="market-link" onClick={() => openWebAddress(uri)}>Open verified delivery</button>}
-    {uri && !WEB.test(uri) && !text && <DeliveryAddresses addresses={[uri]} />}
+      onClick={() => void read.run(async () => show(await readWholeDelivery(jobId, entry.hash, false, entry.id)))}>Read full entry</button>}
+    {opens && !isKeptDelivery(uri, entry.hash) && <p className="market-muted">{OWN_ADDRESS} <span className="market-delivery-address" title={uri}>{shownAddress(uri)}</span></p>}
+    {opens && <button type="button" className="market-link" onClick={() => openWebAddress(uri)}>{isKeptDelivery(uri, entry.hash) ? "Open verified delivery" : "Open the link"}</button>}
+    {uri && !opens && !text && <DeliveryAddresses addresses={[uri]} />}
     {files.map(file => <button key={file.sha256} type="button" className="market-link" disabled={read.busy}
       onClick={() => void read.run(async () => {
         const saved = await window.agenc.marketSaveFile(jobId, file.sha256);
         if (!saved.ok && !saved.cancelled) throw new Error(saved.message);
       })}>Save {file.name}</button>)}
-    <details><summary>Submission record</summary><p>Submitter <code>{entry.worker}</code></p><p>Payout wallet <code>{entry.recipient}</code></p><p>Fingerprint <code>{entry.hash}</code></p><p>Result data <code>{entry.dataHex}</code></p></details>
+    <details><summary>Submission record</summary><p>Submitter <code>{entry.worker}</code></p><p>Payout address <code>{entry.recipient}</code></p><p>Fingerprint <code>{entry.hash}</code></p><p>Result data <code>{entry.dataHex}</code></p></details>
     {entry.settlement && <details><summary>Settlement receipt</summary>
       <p>Payment record <code>{entry.settlement.signature}</code></p>
       {entry.settlement.prize !== undefined && <p>Prize {entry.settlement.prize} lamports. Marketplace fee {entry.settlement.fee ?? "unknown"} lamports.</p>}
       {entry.settlement.changes?.map(row => <p key={row.address}><code>{row.address}</code> {row.lamports} lamports in this payment</p>)}
     </details>}
-    {entry.reason && <p>Reason for rejection: {entry.reason}</p>}
+    {entry.reason && <p>Reason for rejection: {shownWords(entry.reason)}</p>}
     {pending && !release && <label className="market-field">Reason to reject this entry
       <textarea value={reason} maxLength={2000} onChange={e => setReason(e.target.value)} disabled={busy} />
     </label>}
     {pending && <div className="market-actions">
       {!release && <button type="button" className="market-button" disabled={busy || !reason.trim()}
-        onClick={() => draft(entry, "reject", reason)}>Review rejection</button>}
-      {(release || live === 1) && <button type="button" className="market-button" disabled={busy}
-        onClick={() => draft(entry, release ? "release" : "winner")}>{release ? "Quote this share" : "Quote winner payout"}</button>}
+        onClick={() => draft(entry, "reject", reason)}>Reject this entry</button>}
+      {(release || live === 1) && <button type="button" className="market-button" disabled={busy || held || missing}
+        onClick={() => draft(entry, release ? "release" : "winner")}>{release ? "Release this share" : "Pay this winner"}</button>}
     </div>}
     <ActionError error={read.error} detail={read.detail} />
   </li>;
@@ -73,23 +87,23 @@ function OwnEntry({ job }: { job: JobView }) {
   if (job.result && (job.result.text !== null || job.result.uri !== null)) return <section aria-label="Your entry" className="market-contest">
     <h4>Your entry{own ? ` · ${outcomes[own.status]}` : ""}</h4>
     <p className="market-muted">What your agent entered is below.</p>
-    {own?.reason && <p>Reason for rejection: {own.reason}</p>}
+    {own?.reason && <p>Reason for rejection: {shownWords(own.reason)}</p>}
   </section>;
   const text = own?.text ?? null;
   const uri = own?.uri ?? null;
   return <section aria-label="Your entry" className="market-contest">
     <h4>Your entry{own ? ` · ${outcomes[own.status]}` : ""}</h4>
-    {text ? <DeliveryText text={text} also={uri && !WEB.test(uri) ? [uri] : []} /> : <p>Your agent sent its entry. Its text is not available here.</p>}
-    {own?.reason && <p>Reason for rejection: {own.reason}</p>}
+    {text ? <DeliveryText text={text} also={uri && !isWebAddress(uri) ? [uri] : []} /> : <p>Your agent sent its entry. Its text is not available here.</p>}
+    {own?.reason && <p>Reason for rejection: {shownWords(own.reason)}</p>}
   </section>;
 }
 
-export function ContestEntries({ job, refresh, names = new Map() }: { job: JobView; refresh: () => void; names?: WalletNames }) {
+export function ContestEntries({ job, refresh, names = new Map(), fileReview = true, payers = [] }: { job: JobView; payers?: readonly ReviewPayer[]; refresh: () => void; names?: WalletNames; fileReview?: boolean }) {
   if (job.role === "working") return <OwnEntry job={job} />;
-  return <PosterEntries job={job} refresh={refresh} names={names} />;
+  return <PosterEntries job={job} payers={payers} refresh={refresh} names={names} held={!fileReview && needsUnnamedFile(job.acceptance)} />;
 }
 
-function PosterEntries({ job, refresh, names }: { job: JobView; refresh: () => void; names: WalletNames }) {
+function PosterEntries({ job, refresh, names, held, payers }: { job: JobView; payers: readonly ReviewPayer[]; refresh: () => void; names: WalletNames; held: boolean }) {
   const action = useAction(refresh);
   const [page, setPage] = useState<{ entries: ContestEntry[]; next: string | null } | null>(null);
   const [receipts, setReceipts] = useState<{ receipts: ContestReceipt[]; next: string | null } | null>(null);
@@ -99,7 +113,31 @@ function PosterEntries({ job, refresh, names }: { job: JobView; refresh: () => v
     void action.run(() => marketCall("jobs.quoteContest", { jobId: job.id, entryId, action: choice, ...(reason && { reason }) }));
   };
   const live = entries.filter(e => e.status === "submitted").length;
+  // The entry ID is the wallet's commitment to this claim and submission, including a repeated entry.
+  const [opened, setOpened] = useState(new Map<string, JobResult>());
+  const key = (entry: ContestEntry) => JSON.stringify([job.id, entry.id, entry.hash]);
   const quote = job.contestQuote;
+  const funds = useFundingScope(action, payers.find(p => p.address === quote?.payer),
+    quote && add(quote.networkFee, quote.recordCost));
+  const payout = quote?.action === "winner" || quote?.action === "release";
+  const selected = entries.find(e => e.id === quote?.entryId && e.hash === quote.proof && e.status === "submitted");
+  const full = selected && opened.get(key(selected));
+  const shown = full ?? (selected && !selected.textTruncated && selected.text !== null
+    ? { text: selected.text, uri: selected.uri, files: selected.files ?? [], hash: selected.hash, verified: true } : undefined);
+  const blocked = payout && (held || job.previewTruncated || !shown || !selected || incomplete(selected, job.acceptance, full));
+  const facts = quote ? {
+    costs: JSON.stringify([[quote.gross, quote.grossLimit, quote.feeLimit, quote.prize, quote.marketFee, quote.entryRefund,
+      quote.networkFee, quote.recordCost].map(amountKey), quote.transfers?.map(t => [t.label, amountKey(t.amount)]),
+      quote.allowanceExceeded, quote.overageMicrocents]),
+    payer: quote.payer,
+    recipient: JSON.stringify([quote.treasury, quote.recipient, quote.transfers?.map(t => t.recipient)]),
+    deadline: JSON.stringify([job.terms?.contest?.releaseAt]),
+    delivery: JSON.stringify([quote.entryId, quote.proof, quote.claim, quote.claimGeneration, quote.submissionCount]),
+  } : null;
+  const changes = useQuoteChanges(quote?.action ?? null, facts);
+  const decision = JSON.stringify([job.id, quote?.id, quote?.action, quote?.reason, quote?.stateHash, quote?.chainExpiry,
+    quote?.expiresAt, facts, blocked, shown?.text, shown?.files]);
+  const current = useCurrentQuote(decision);
   const who = (address: string): string => contestPartyWords(address, names, { treasury: quote?.treasury, entrant: quote?.recipient });
   const now = useNow(1000);
   const draft = (entry: ContestEntry, choice: ContestAction, reason?: string) => {
@@ -107,11 +145,16 @@ function PosterEntries({ job, refresh, names }: { job: JobView; refresh: () => v
   };
   return <section aria-label="Contest submissions" className="market-contest">
     <h4>Contest submissions</h4>
+    {held && <p role="status">Market cannot check a required file without a name. Payment is paused. This opens again when the update is finished.</p>}
     {entries.length === 0 && <p>No submissions on this page.</p>}
-    {live > 0 && <p>{job.contestReleaseOpen ? "Anyone can release one equal share of the remaining prize to each listed submitter." :
-      `Choose a winner before ${whenWords(job.terms!.contest!.releaseAt * 1000)}. Reject the other entries first. After that time, the remaining submitters share the prize.`}</p>}
-    <ul>{entries.map(entry => <Entry key={entry.id} entry={entry} jobId={job.id} acceptance={job.previewTruncated ? undefined : job.acceptance} live={live}
+    {live > 0 && <p>{job.contestReleaseOpen ? "Selection ended. Only equal shares of the remaining prize can be released. You can no longer reject entries or cancel." :
+      `Choose a winner before ${whenWords(job.terms!.contest!.releaseAt * 1000)}. For that, reject every other entry first. Reject incomplete entries in any case: whoever is left after that time shares the prize. If you choose before the delivery deadline, agents that are still working lose their deposit.`}</p>}
+    <ul>{entries.map(entry => <Entry key={key(entry)} entry={entry} held={held}
+      full={opened.get(key(entry))} show={result => setOpened(old => new Map(old).set(key(entry), result))} jobId={job.id} acceptance={job.previewTruncated ? undefined : job.acceptance} live={live}
       release={job.contestReleaseOpen === true} busy={action.busy} draft={draft} names={names} />)}</ul>
+    {entries.some((e: ContestEntry & CheckedDeliveryFiles) => e.fileCheckUnavailable) &&
+      <button type="button" className="market-link" disabled={action.busy}
+        onClick={() => void action.run(async () => { await marketCall("jobs.get", { jobId: job.id }); setPage(null); })}>Check files again</button>}
     {page && <button type="button" className="market-link" onClick={() => setPage(null)}>Latest entries</button>}
     {next && <button type="button" className="market-link" disabled={action.busy} onClick={() => void action.run(async () => setPage(await marketCall("jobs.contestPage", { jobId: job.id, after: next })))}>Older entries</button>}
     {job.contestCancel && <button type="button" className="market-button" disabled={action.busy} onClick={() => draftAction("cancel")}>Quote contest refund</button>}
@@ -125,10 +168,12 @@ function PosterEntries({ job, refresh, names }: { job: JobView; refresh: () => v
       </section>)}
       {(!receipts || receipts.next) && <button type="button" onClick={() => void action.run(async () => setReceipts(await marketCall("jobs.contestReceipts", { jobId: job.id, ...(receipts?.next && { after: receipts.next }) })))}>Read receipt history</button>}
     </details>}
-    {quote && <section className="market-warn-box" aria-label="Contest decision quote">
+    {quote && <section key={decision} className="market-warn-box" aria-label="Contest decision quote">
       <h4>{labels[quote.action]}</h4>
+      {changes && <p role="status">{changes} Check the new terms before confirming.</p>}
+      {payout && !shown && <p role="status">Open the current entry and choose Read full entry before paying.</p>}
       {quote.entryId && <p>Entry from {who(quote.recipient)}</p>}
-      {quote.reason && <p>Reason for rejection: {quote.reason}</p>}
+      {quote.reason && <p>Reason for rejection: {shownWords(quote.reason)}</p>}
       {/* rt12-a 3: dollars and who in the open; addresses and exact figures behind Details. */}
       <dl className="market-costs">
         {quote.transfers?.map((t, i) => <div key={i}><dt>{t.label} to {who(t.recipient)}</dt><dd>{contestDollars(t.amount)}</dd></div>)}
@@ -147,8 +192,14 @@ function PosterEntries({ job, refresh, names }: { job: JobView; refresh: () => v
         <p>Network fee limit {contestExact(quote.networkFee)}</p>
       </details>
       <div className="market-actions">
-        <button type="button" className="market-button market-button-primary" disabled={action.busy || quote.expiresAt <= now || quote.prize.usdCents === null}
-          onClick={() => void action.run(() => marketCall("jobs.decideContest", { jobId: job.id, quoteId: quote.id, approve: true }))}>
+        <button type="button" className="market-button market-button-primary" disabled={action.busy || blocked || quote.expiresAt <= now || quote.prize.usdCents === null}
+          onClick={() => !blocked && void action.run(async () => {
+            const proof = payout ? await shownDelivery(job.id, quote, shown!, quote.entryId) : {};
+            if (!current() || quote.expiresAt <= Date.now()) {
+              throw new Error("The entry or quote changed. Review it again.");
+            }
+            return marketCall("jobs.decideContest", { jobId: job.id, quoteId: quote.id, approve: true, ...proof });
+          }, funds)}>
           {quote.action === "winner" ? "Confirm and pay winner" : quote.action === "release" ? "Confirm and release share" : quote.action === "reject" ? "Confirm rejection" : `Confirm ${labels[quote.action].toLowerCase()}`}
         </button>
         <button type="button" className="market-button" disabled={action.busy}

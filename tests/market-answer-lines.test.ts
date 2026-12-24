@@ -21,7 +21,7 @@ import { MarketCallBook } from "../src/main/market/marketCalls.js";
 import { MARKET_TOOL_GUIDANCE, MARKET_TOOL_INSTRUCTIONS, MARKET_TOOL_POINTER, registerMarketTools, type MarketToolHost } from "../src/main/market/marketTools.js";
 import { approvalFigures, offerFigures, setupFigures, type FigureLine } from "../src/main/market/answerFigures.js";
 import { workFigures } from "../src/main/market/workFigures.js";
-import { RELEASE_CARD_WORDS, WORK_CARD_WORDS, WorkAnswers } from "../src/main/market/workAnswers.js";
+import { WORK_CARD_WORDS, WorkAnswers } from "../src/main/market/workAnswers.js";
 import { inChatCardAnswer } from "../src/main/market/chatCardTerms.js";
 import { sellerLines, shortApprovalCard, shortOfferCard, type ShortLine } from "../src/renderer/src/components/market/chatCardWords.js";
 import { shortWorkCard } from "../src/renderer/src/components/market/ChatWorkCards.js";
@@ -132,7 +132,7 @@ describe("a hire's and a request's figures are the card's open lines (rt14-b bug
     const ask = await chat(SECOND_POST);
     const answer = await ask("market_post", { request: "One short slogan for a bakery.", reward_usd: 0.1 });
     expect(answer.card_figures!.lines).toEqual(cardOpenLines(SECOND_POST));
-    expect(answer.message).toContain("Its card says: Moves $1.41 from your main balance. Its lines: Reward $0.10; Deposit, returned when the job ends $1.19; Rent kept by the marketplace $0.13; Of the reward, up to 5% to the marketplace less than $0.01.");
+    expect(answer.message).toContain("Its card says: Moves $1.41 from your main balance. Its lines: Reward $0.10; Comes back when the job is over $1.19; Kept for the marketplace's records $0.13; Of the reward, up to 5% to the marketplace less than $0.01.");
     expect(answer.message).toContain("Tell the user every one of these lines");
     expect(answer.message).not.toMatch(/network fee/i);
   });
@@ -175,7 +175,7 @@ const JOB: WorkerJobView = {
   feeReserve: usd(1), modelBudgetCents: 10, networkFee: usd(0.1), contest: false, depositReturns: null, releaseBy: null, releaseWindow: null, expiresAt: null,
   resultHash: null, resultBytes: null, preview: null, canSubmit: false, canRelease: false,
 };
-/** rt14-c's take: Deposit $0.50 + Claim rent $0.23 = "From your agent's own money $0.73"; the network fee only in Details. */
+/** rt14-c's take: Deposit $0.50 + what is held $0.23 = "From your agent's own money $0.73"; the network fee only in Details. */
 const TAKE: WorkerQuote = {
   id: "work_1", agentId: "agent_1", action: "claim", job: JOB, expiresAt: 1800000000000, charge: usd(73), dailyRemaining: usd(500),
   flows: [
@@ -193,13 +193,25 @@ const SUBMIT: WorkerQuote = { ...TAKE, id: "work_2", action: "submit", charge: u
 const GIVE_BACK: WorkerQuote = { ...TAKE, id: "work_3", action: "release", charge: usd(1), flows: [{ label: "Network fee", from: WORKER, to: "Network", amount: usd(1) }] };
 
 describe("a take's, a submit's and a give back's figures are the card's open lines", () => {
+  it("keeps a contest deposit at risk until settlement on the Take card and in chat", () => {
+    const quote = { ...TAKE, job: { ...JOB, contest: true, selectionDeadline: 1800000000 } };
+    const card = shortWorkCard(quote);
+    const figures = workFigures(quote)!;
+    expect(figures.lines).toEqual(asCard(card.lines));
+    expect(figures.lines).toContainEqual({ label: "Entry deposit, returned at settlement", amount: "$0.50" });
+    expect(figures.words).not.toContain("back on delivery");
+    expect(card.note).toMatch(/without a delivery.*lost.*cannot be released early/i);
+    expect(figures.words).toContain(card.note);
+    expect(card.details).toContainEqual({ label: "Winner selection ends", value: whenWords(quote.job.selectionDeadline * 1000) });
+  });
+
   it("each as shortWorkCard, with no network fee and no transfer the card keeps behind Details", () => {
     for (const quote of [TAKE, SUBMIT, GIVE_BACK]) {
       const figures = workFigures(quote)!;
       expect(figures.lines, quote.action).toEqual(asCard(shortWorkCard(quote).lines));
       expect(figures.words, quote.action).not.toMatch(/Network fee|Submission rent|Deposit to/);
     }
-    expect(workFigures(TAKE)!.words).toBe("Its card says: Reward $0.10; Your agent gets after fees $0.10; Deposit, back on delivery $0.50; Claim rent $0.23; From your agent's own money $0.73. The deposit comes back on delivery, or if the job is given back within its first hour.");
+    expect(workFigures(TAKE)!.words).toBe("Its card says: Reward $0.10; Your agent gets after fees $0.10; Deposit, back on delivery $0.50; Held until the job is over $0.23; From your agent's own money $0.73. The deposit comes back on delivery, or if the job is given back within its first hour.");
   });
 
   it("shows each quoted transfer's exact amount and accounts behind Details", () => {
@@ -262,9 +274,9 @@ describe("what an agent says while a card waits stays true after any answer (rt1
     const texts = { pointer: MARKET_TOOL_POINTER, instructions: MARKET_TOOL_INSTRUCTIONS, offline: OFFLINE.instructions, ...MARKET_TOOL_GUIDANCE };
     for (const [who, text] of Object.entries(texts)) for (const stale of STALE) expect(text, `${who} ${stale}`).not.toMatch(stale);
     for (const text of [MARKET_TOOL_POINTER, MARKET_TOOL_INSTRUCTIONS, OFFLINE.instructions, MARKET_TOOL_GUIDANCE.market_post, MARKET_TOOL_GUIDANCE.market_offer]) {
-      expect(text).toContain("say what you asked for, its figures, and that the card in this chat shows what happens");
+      expect(text).toContain("Say what you asked for and give its figures. Direct the user to Waiting for you in Market.");
       expect(text).toContain("Never call the card or what it asks for waiting, pending, not live or not posted yet");
-      expect(text).toContain("never promise to check, list or follow up once they answer");
+      expect(text).toContain("Never promise to check, list or follow up once they answer");
     }
   });
 
@@ -275,24 +287,26 @@ describe("what an agent says while a card waits stays true after any answer (rt1
   it("a hire's and a post's answers say what was asked and where the card is, not that it waits or a check after the answer", async () => {
     for (const [name, approval, args] of [["market_post", SECOND_POST, { request: "One short slogan for a bakery.", reward_usd: 0.1 }], ["market_hire", HIRE, { service: LISTING, request: "A haiku." }]] as const) {
       const answer = await (await chat(approval))(name, args);
-      expect(answer.message, name).toMatch(/^Asked the user to approve \$0\.\d\d for .+, on its card in this chat \(also in Market\)\. The card shows what happens when they answer;/);
+      expect(answer.message, name).toMatch(/^Asked the user to approve \$0\.\d\d for .+\. They can review the card under Waiting for you in Market\./);
       for (const stale of STALE) expect(answer.message, `${name} ${stale}`).not.toMatch(stale);
       expect(answer.message, name).toContain("If they approve, it is paid from");
       // The job's own status words stay true after the answer too (this PC's Claude Code run: "It is waiting for your approval").
-      expect((answer as unknown as { job: { status_text: string } }).job.status_text, name).toBe("The user was asked for their yes on its card in this chat; the card shows what happens.");
+      expect((answer as unknown as { job: { status_text: string } }).job.status_text, name).toBe("The user was asked to review the card under Waiting for you in Market.");
     }
   });
 
   it("the wallet's own waiting sentence is said the new way", () => {
     expect(inChatCardAnswer({ message: "Waiting for the user to approve $0.20 for Haiku Writer in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer." }).message)
-      .toBe("Asked the user to approve $0.20 for Haiku Writer, on its card in this chat (also in Market). The card shows what happens when they answer; nothing is spent before their yes. If they ask later, market_status with this job_id says what became of it.");
+      .toBe("Asked the user to approve $0.20 for Haiku Writer. They can review the card under Waiting for you in Market. Nothing is spent before their yes. If they ask later, market_status with this job_id says what became of it.");
   });
 
-  it("a give-back card's answer names Market's Waiting for you, where its card always is (mainnet 12-01)", () => {
-    for (const stale of STALE) expect(RELEASE_CARD_WORDS).not.toMatch(stale);
-    expect(RELEASE_CARD_WORDS).toMatch(/^Its card is in this chat and under Waiting for you in Market:/);
-    expect(RELEASE_CARD_WORDS).not.toMatch(/when the chat shows it/);
-    expect(MARKET_TOOL_GUIDANCE.market_work).toContain("A give-back card's answer names Waiting for you in Market too: say both places, as it does.");
+  it("only mentions a second copy conditionally and never promises one to outside agents", () => {
+    for (const text of [MARKET_TOOL_POINTER, MARKET_TOOL_INSTRUCTIONS, OFFLINE.instructions, MARKET_TOOL_GUIDANCE.market_work]) {
+      expect(text).toContain("If the card also appears in chat, they can answer it there.");
+      expect(text).not.toMatch(/card (?:is )?in this chat|will show here|never tell them to open Market/);
+    }
+    expect(inChatCardAnswer({ note: "The user can open these files in the Market panel." }).note)
+      .toBe("The user can open these files in Market.");
   });
 
   it("a worker card's answer and its later list say no waiting", () => {
@@ -301,7 +315,8 @@ describe("what an agent says while a card waits stays true after any answer (rt1
     book.asked("q", "agent_1", "claim", "Take job: sea", null, "x");
     const [line] = book.report("agent_1");
     for (const stale of STALE) expect(line!.message).not.toMatch(stale);
-    expect(line!.message).not.toMatch(/waiting/i);
+    expect(line!.message).toContain("under Waiting for you in Market");
+    expect(line!.message).not.toContain("in this chat");
   });
 });
 

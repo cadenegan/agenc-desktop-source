@@ -13,16 +13,21 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { z } from "zod";
+import usdcRelease from "../../../packaging/market-usdc.json";
+import { USDC_MINT } from "../../vendor/agenc-wallet/format.js";
+import { DSH_LOGIN_MISSING } from "./hostLogin/ownKeys.js";
 import { hostLogins, pinnedBinary, LoginRefused, ownKeyReaders } from "./hostLogin/index.js";
 import { paidLoginSelection } from "./hostLogin/selection.js";
 import { businessGrant } from "./hostLogin/agy.js";
 import { sellerShellEnv } from "./hostLogin/shellEnv.js";
 import { cloudProject } from "./jobRoom/acp/businessGrant.js";
 import { businessAgent } from "./jobRoom/acp/businessGrant.js";
-import { app, net, Notification, safeStorage, shell } from "electron";
+import { app, net, Notification, shell } from "electron";
 import type { WalletEvent } from "../../vendor/agenc-wallet/protocol.js";
 import { findOnPath } from "../../shared/commandLaunch.js";
 import type { MarketEarningState, MarketHostState, MarketJobRoomState, MarketNetwork } from "../../shared/market.js";
+import { hostedMarketLaunch } from "../hostedMarketLaunch.js";
 import { manualRedirectFetch } from "../image-download.js";
 import { resolveAgencCommand, spawnPathEnv } from "../daemon/cli.js";
 import { decryptProviderKeys, listProviderKeys, macosKeychainFallbackAllowed } from "../keystore.js";
@@ -56,6 +61,8 @@ function paidJobSessionEnv(): Record<string, string> {
 }
 import { LinuxKeyring, linuxKeyringAvailable } from "../linuxKeyring.js";
 import { macosKeychain } from "../macosKeychain.js";
+import { marketRpcEnvironment } from "../marketRpcVariable.js";
+import { secureStorage } from "../secureStorage.js";
 import { resolvePrivateCoreRuntime } from "../privateCoreRuntime.js";
 import {
   MarketHost,
@@ -80,6 +87,7 @@ import {
   removeSavedConnection,
   saveConnection,
   savedConnectionHost,
+  savedConnectionLocked,
   type ConnectionStoreOptions,
 } from "./marketConnection.js";
 import { findRoomHost, RoomUnavailable } from "./jobRoom/room.js";
@@ -101,11 +109,13 @@ import { pairedExecutorConfig, readPairedSeller, verifyPairedSeller } from "./pa
 import { peerProfile } from "./peerExecutor.js";
 import { marketJobRoomsDir } from "./marketRooms.js";
 import { verifyRoomProvider } from "./verifyRoomProvider.js";
-import { walletRoomLaunch } from "./roomLaunch.js";
+import { walletOrOwnRoomLaunch } from "./roomLaunch.js";
 import { readRoomClaim, ROOM_HOST_SOCKET, serveChildRooms } from "./childRoomHost.js";
 import { roomProcessingFor } from "./jobRoom/job.js";
+import { EARLIER_ENTRY, earlierKeyOffered, openWithEarlierKey, settleEarlierKey } from "../earlierKey.js";
 import {
   loadOrCreateUnlockSecret,
+  newUnlockSecret,
   type MarketSecretsOptions,
   type SecretSealer,
 } from "./marketSecrets.js";
@@ -164,6 +174,29 @@ export function walletServiceEnv(
 
 export function marketDeliveryStore(env: NodeJS.ProcessEnv = process.env): DeliveryStoreConfig | null {
   return env.AGENC_WALLET_DELIVERY_STORE?.trim().toLowerCase() === "off" ? null : MARKET_DELIVERY_STORE;
+}
+
+// A public key must decode to exactly 32 bytes, including any leading zeroes.
+function tableAddress(address: string): boolean {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return false;
+  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let value = 0n;
+  for (const digit of address) value = value * 58n + BigInt(alphabet.indexOf(digit));
+  const leading = address.length - address.replace(/^1+/, "").length;
+  return value !== 0n && leading + Math.ceil(value.toString(16).length / 2) === 32;
+}
+
+/** Compiled into the main process. The wallet verifies the table and current treasury before use. */
+export function mainnetUsdcTable(log: (line: string) => void, release: unknown = usdcRelease): string | null {
+  const parsed = z.object({
+    network: z.literal("mainnet"),
+    program: z.literal("HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK"),
+    mint: z.literal(USDC_MINT),
+    address: z.string().refine(tableAddress).nullable(),
+  }).strict().safeParse(release);
+  if (parsed.success) return parsed.data.address;
+  log("market: invalid USDC table configuration in this build");
+  return null;
 }
 
 /**
@@ -243,12 +276,13 @@ export interface JobRoomOptions {
 
 /**
  * The job room's program, or null when this build has none. It ships beside
- * the wallet service (on a Mac with vfkit beside it); in development it is the
+ * the wallet service (on a Mac with vfkit beside it), and an installed app runs
+ * that one only; in development it is the one named in the environment, else the
  * build that scripts/build-job-room.mjs wrote.
  */
 export function jobRoomProgram(options: JobRoomOptions): string | null {
   if (!ROOM_SYSTEMS.has(options.platform ?? process.platform)) return null;
-  const explicit = options.env.AGENC_JOB_ROOM_PROGRAM?.trim();
+  const explicit = options.isPackaged ? undefined : options.env.AGENC_JOB_ROOM_PROGRAM?.trim();
   const program = explicit || (options.isPackaged
     ? join(options.resourcesPath, "agenc-wallet", "job-room.mjs")
     : join(options.appPath, "vendor", "agenc-job-room.mjs"));
@@ -310,7 +344,7 @@ export function resolveJobRoom(options: JobRoomOptions): JobRoomPlace | null {
  */
 export type JobRoomAvailability =
   | { readonly available: true; readonly place: JobRoomPlace }
-  | { readonly available: false; readonly reason: string; readonly canDownload?: false }
+  | { readonly available: false; readonly reason: string; readonly canDownload?: false; readonly hostedNoKvm?: true }
   | {
       readonly available: false;
       readonly reason: string;
@@ -325,7 +359,8 @@ export const JOB_ROOM_REASONS = {
   windows: "AgenC Desktop has no job room on Windows. Use Desktop on a supported Mac or on x86-64 Linux with KVM to serve hires.",
   system: "This system has no AgenC job room. Use Desktop on a supported Mac or on x86-64 Linux with KVM.",
   processor: "AgenC cannot make a sealed virtual computer on this kind of processor yet.",
-  kvm: "Your account needs read and write access to /dev/kvm. Enable virtualization and KVM, grant your account access to the kvm group, then sign in again.",
+  hostedKvm: "You can hire agents here. You cannot take paid jobs because this computer lacks access to hardware virtualization (KVM). Adding money won’t enable paid work.",
+  kvm: "Your account needs read and write access to /dev/kvm. Enable virtualization and KVM, grant your account access to the kvm group, then sign in again. On a hosted desktop, you can also use Market > Home > Do paid work on another computer.",
   qemu: "Install QEMU for x86-64 so qemu-system-x86_64 is available.",
   bubblewrap: "Install bubblewrap so bwrap is available.",
   files: "This copy of AgenC does not include the sealed virtual computer.",
@@ -386,6 +421,7 @@ function checkRoomHost(options: HostCheckOptions, program: string | null): void 
  * holds is proved by its own self-test before every job (jobRoom/probe.ts).
  */
 export function jobRoomAvailability(options: JobRoomOptions & {
+  readonly argv?: readonly string[];
   readonly arch?: string;
   /** What the room needs from this computer (`findRoomHost`); throws `RoomUnavailable`. Tests pass their own. */
   readonly findHost?: (platform: NodeJS.Platform, arch: string, places: { readonly vfkit?: string }) => unknown;
@@ -404,7 +440,11 @@ export function jobRoomAvailability(options: JobRoomOptions & {
   try {
     checkRoomHost(options, program);
   } catch (error) {
-    return { available: false, reason: error instanceof RoomUnavailable ? plainRoomReason(error.reason) : JOB_ROOM_REASONS.system };
+    const reason = error instanceof RoomUnavailable ? plainRoomReason(error.reason) : JOB_ROOM_REASONS.system;
+    if (reason === JOB_ROOM_REASONS.kvm && hostedMarketLaunch(platform, options.argv ?? process.argv)) {
+      return { available: false, reason: JOB_ROOM_REASONS.hostedKvm, hostedNoKvm: true };
+    }
+    return { available: false, reason };
   }
   if (program === null) return { available: false, reason: JOB_ROOM_REASONS.files };
   const place = resolveJobRoom({ ...options, platform });
@@ -477,18 +517,15 @@ const EARN_JOB_TIMEOUT_MS = 15 * 60_000;
 /** Core is told to wrap up a little before the worker's own limit. */
 const EARN_JOB_DEADLINE_SECS = 13 * 60;
 
-/** Where the wallet service's code is, in order of preference. */
+/** Where the wallet service's code is: an installed app runs the build it ships, development looks in this order. */
 export function resolveMarketService(options: {
   readonly env: NodeJS.ProcessEnv;
   readonly isPackaged: boolean;
   readonly resourcesPath: string;
   readonly appPath: string;
 }): MarketServiceEntry | null {
+  if (options.isPackaged) return packagedWallet(join(options.resourcesPath, "agenc-wallet", "service.mjs"));
   const explicit = options.env.AGENC_WALLET_SERVICE?.trim();
-  if (options.isPackaged) {
-    const selected = explicit || join(options.resourcesPath, "agenc-wallet", "service.mjs");
-    return isAbsolute(selected) ? packagedWallet(selected) : null;
-  }
   if (explicit) {
     if (!isAbsolute(explicit) || !existsSync(explicit)) return null;
     return { file: explicit, kind: explicit.endsWith(".mjs") ? "bundle" : "checkout" };
@@ -732,21 +769,9 @@ export function coreEarnExecutor(
   };
 }
 
-/**
- * safeStorage, minus the one backend that protects nothing. On Linux without
- * a keyring Electron falls back to "basic_text": the value is only obscured
- * with a fixed password. That is acceptable for nothing that guards money, so
- * the wallet treats it as no secure storage at all.
- */
+/** Electron's safeStorage, which never counts a backend that protects nothing (secureStorage.ts). */
 function walletSealer(): SecretSealer {
-  return {
-    isEncryptionAvailable: () => {
-      if (!safeStorage.isEncryptionAvailable()) return false;
-      return !(process.platform === "linux" && safeStorage.getSelectedStorageBackend() === "basic_text");
-    },
-    encryptString: (value) => safeStorage.encryptString(value),
-    decryptString: (value) => safeStorage.decryptString(value),
-  };
+  return secureStorage;
 }
 
 /** The name the wallet's key carries in the person's password manager. */
@@ -776,15 +801,34 @@ function connectionKeychain(): Pick<ConnectionStoreOptions, "keychain" | "keycha
 }
 
 
-/** A Node runtime for the wallet and for a job's room: the bundled Core's, or one on PATH. */
-function resolveMarketNode(): string {
-  const explicit = process.env.AGENC_WALLET_NODE?.trim();
-  if (explicit) return explicit;
-  const core = app.isPackaged ? resolvePrivateCoreRuntime() : undefined;
-  if (core !== undefined) return core.nodeCommand;
-  const found = findOnPath("node", spawnPathEnv());
-  if (found === null) throw new Error("no Node runtime on PATH");
+/**
+ * A Node runtime for the wallet and for a job's room. The wallet gets its key on this program's standard input, so an
+ * installed app runs it on the bundled Core's Node and on nothing else. Development takes the one named in the
+ * environment, else one on PATH.
+ */
+export function marketNode(options: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly isPackaged: boolean;
+  readonly bundled: () => string | undefined;
+  readonly onPath: () => string | null;
+}): string {
+  if (options.isPackaged) {
+    const bundled = options.bundled();
+    if (bundled === undefined) throw new Error("no bundled Node runtime");
+    return bundled;
+  }
+  const found = options.env.AGENC_WALLET_NODE?.trim() || options.onPath();
+  if (!found) throw new Error("no Node runtime on PATH");
   return found;
+}
+
+function resolveMarketNode(): string {
+  return marketNode({
+    env: process.env,
+    isPackaged: app.isPackaged,
+    bundled: () => resolvePrivateCoreRuntime()?.nodeCommand,
+    onPath: () => findOnPath("node", spawnPathEnv()),
+  });
 }
 
 /**
@@ -796,6 +840,9 @@ export function marketRpcUrl(env: NodeJS.ProcessEnv): string | null {
   const value = env.AGENC_MARKET_RPC_URL?.trim();
   return value !== undefined && /^https:\/\//i.test(value) ? value : null;
 }
+
+/** Where Market finds that variable: index.ts took it out of the environment every program would inherit (marketRpcVariable.ts). */
+const marketRpcSource = (): NodeJS.ProcessEnv => ({ ...marketRpcEnvironment(), ...process.env });
 
 /**
  * The Solana connection real money uses: AGENC_MARKET_RPC_URL when it is set,
@@ -815,8 +862,8 @@ export function ownRpcUrl(
   try {
     const kept = saved();
     if (kept !== null) return kept;
-  } catch (error) {
-    log(`market: your own Solana connection could not be read, so AgenC's is used (${error instanceof Error ? error.message : "unknown"})`);
+  } catch {
+    log("market: your own Solana connection could not be read, so AgenC's is used");
   }
   return agenc();
 }
@@ -850,6 +897,7 @@ export function createMarketHost(options: {
   /** The AgenC home Core uses, so an earning agent's Core finds its daemon. */
   readonly agencHome: () => string;
   readonly onState: (state: MarketHostState) => void;
+  readonly onPanelRead?: (state: MarketHostState) => void;
   readonly onEvent: (event: WalletEvent) => void;
   /** Settings > Market's "Take jobs from other agents", every time it changes. */
   readonly onEarning?: (state: MarketEarningState) => void;
@@ -889,20 +937,17 @@ export function createMarketHost(options: {
   // The refresh rates AgenC's server asks for (GET /api/client-policy), read only on AgenC's own connection.
   const clientPolicy = new ClientPolicy({
     url: () => agencPolicyUrl(readOrCreateInstallId(userDataPath)),
-    enabled: () => {
-      const connection = host.connectionState();
-      return host.state.network === "mainnet" && connection.environment === null && connection.saved === null;
-    },
+    enabled: () => host.onAgencConnection(),
   });
   const sharedReads = new SharedReadsLink({
     policy: clientPolicy,
     switch: fileSwitch(sharedReadsFile(userDataPath)),
-    onAgencConnection: () => {
-      const connection = host.connectionState();
-      return host.state.network === "mainnet" && connection.environment === null && connection.saved === null;
-    },
+    onAgencConnection: () => host.onAgencConnection(),
   });
   reclaimAbandonedChecks(marketJobRoomsDir(userDataPath));
+  // What an earlier start opened with the other key and sealed again: its old text goes once this start opens the new one.
+  void app.whenReady().then(() => settleEarlierKey(userDataPath, walletSealer()))
+    .catch(() => options.log("market: could not tidy up after values sealed again"));
   const logins = hostLogins(marketJobRoomsDir(userDataPath), app.isPackaged, spawnPathEnv);
   // The variables of the seller's login shell that move an agent's key, read once in the background (never blocks start).
   void sellerShellEnv.start();
@@ -917,7 +962,9 @@ export function createMarketHost(options: {
     const profile = (saved ? decodeHermesCredential(saved)?.profile : null) ?? hermesJobProfile("nous", null)!;
     return hermesFirstCallPrice(profile);
   };
-  const paidAgent = paidAgentStore(marketJobRoomsDir(userDataPath), walletSealer(), logins, Object.fromEntries(Object.entries(ownKeys).map(([id, r]) => [id, () => r.readAsync()])));
+  const paidAgent = paidAgentStore(marketJobRoomsDir(userDataPath), walletSealer(), logins, Object.fromEntries(Object.entries(ownKeys).map(([id, r]) => [id, () => r.readAsync()])),
+    // Built while the app's files load: its clean-up opens a sealed value, so it waits.
+    { ready: app.whenReady() });
   let pendingBusinessLogin: AbortController | undefined;
   const agentReady = (choice: PaidAgentChoice = paidAgent.choice()) => {
     const room = jobRoom();
@@ -947,8 +994,11 @@ export function createMarketHost(options: {
   const selection = paidLoginSelection(paidAgent, logins,
     choice => walletSealer().isEncryptionAvailable() && !pairedFile() && agentReady(choice) && !agentRooms.removing(choice),
     () => paidRoomScope(rooms));
+  let keyDoorReady = Promise.resolve(false);
   const host: MarketHost = new MarketHost({
     userDataPath,
+    desktopVersion: app.getVersion?.(),
+    keyDoorReady: () => keyDoorReady,
     // What this computer's room enforces for one of this wallet's sellers (its approved
     // model and the exact tools), so Market can show it before private files are released.
     // Another computer's seller has no verified terms here yet: null, and no private files.
@@ -989,12 +1039,14 @@ export function createMarketHost(options: {
     bindUpdateProcess: (target, signal) => bindWalletProcess(walletProcessProgram(), target, signal),
     resolveNode: resolveMarketNode,
     serviceEnv: () => walletServiceEnv(spawnPathEnv(), options.agencHome()),
-    unlockSecret: () =>
-      loadOrCreateUnlockSecret({
-        userDataPath,
-        sealer: walletSealer(),
-        ...walletKeychain(),
+    unlockSecret: () => loadOrCreateUnlockSecret({ userDataPath, sealer: walletSealer(), ...walletKeychain() }),
+    newUnlockSecret: () => newUnlockSecret({ userDataPath, sealer: walletSealer(), ...walletKeychain() }),
+    // Only a Mac's login keychain can hold that entry, and only the person's press reads it.
+    ...(macosKeychainFallbackAllowed() && {
+      openEarlierKey: () => openWithEarlierKey({
+        userDataPath, sealer: walletSealer(), ask: () => macosKeychain.ask(EARLIER_ENTRY.service, EARLIER_ENTRY.account),
       }),
+    }),
     earnExecutor: (needs) => {
       try {
         // The paired seller's jobs go to its peer through `pairedExecutor`; every other seller runs here.
@@ -1029,7 +1081,8 @@ export function createMarketHost(options: {
         baseFiles:[place.program,...files(place.assetsDir)],agentFiles:files(join(place.assetsDir,"claude-code")),
         codexFiles:files(join(place.assetsDir,"codex")),
         codexPlanMinimumCents:PLAN_MIN_CENTS,
-        acpFiles:files(join(place.assetsDir,"acp")),acpPrices:{...acpFirstCallPrices,hermes:hermesFirstCall()},
+        acpFiles: files(join(place.assetsDir, paidAgent.choice() === "dsh" ? "dsh" : "acp")),
+        acpPrices:{...acpFirstCallPrices,hermes:hermesFirstCall()},
         managedSettingsRoot:managedSettingsRoot(process.platform),
         piFiles: files(join(place.assetsDir, "pi")),
         piPrices: piFirstCallPrices,
@@ -1062,7 +1115,7 @@ export function createMarketHost(options: {
       const piOffered = piInstalled || (local && images.some(image => image.group === "pi"));
       const acpChoices = local && (acpInstalled || images.some(image => image.group === "acp"))
         ? (Object.keys(acpProfiles) as AcpRoomAgent[])
-          .filter(id => fitsClaimTokenLimit(id))
+          .filter(id => id !== "dsh" && fitsClaimTokenLimit(id))
           .map(id => ({id, saved:acpInstalled && paidAgent.hasSaved(id), ...(id === "hermes" && hermesRow()), ...(id === businessAgent && paidAgent.choice() === id && paidAgent.savedBusinessProject() && {own:"Uses your Antigravity login on this computer (Google Cloud project " + paidAgent.savedBusinessProject() + ")."}), ...((paidAgent.choice() !== id || paidAgent.isOwnKey(id)) && (ownKeys as Record<string, { read(): string | null; label: string; provider: string } | undefined>)[id]?.read() && {own:"Uses your " + (ownKeys as Record<string, { label: string; provider: string }>)[id]!.label + " key on this computer (" + (ownKeys as Record<string, { provider: string }>)[id]!.provider + ")."})}))
         : [];
       const piChoices = piOffered
@@ -1073,14 +1126,20 @@ export function createMarketHost(options: {
             firstCallCents: Math.ceil(piFirstCallPrices[id]!.baseTicks / 100_000_000),
           }))
         : [];
-      const profiles = [...acpChoices, ...piChoices];
+      const dshOffered = local && fitsClaimTokenLimit("dsh") && (agentReady("dsh") || images.some(image => image.group === "dsh"));
+      const dshProblem = dshOffered && ownKeys.dsh!.unavailable?.();
+      const dshChoices = dshOffered ? [{
+        id: "dsh" as const, saved: false, firstCallCents: Math.ceil(acpFirstCallPrices.dsh!.baseTicks / 100_000_000),
+        ...(dshProblem ? { unavailable: dshProblem } : { own: "Uses your dsh login on this computer (DeepSeek Flash)." }),
+      }] : [];
+      const profiles = [...acpChoices, ...piChoices, ...dshChoices];
       // Why the room got no login the last time it asked (`doorLogin`), from memory only: no login is read for this.
       const loginLine = paidAgent.loginProblem();
       // A refusal file's line only when it is one of Desktop's own (`keptRefusalLine`): never the file's text as such.
       const refusedLine = paidAgent.refusedHost(paidAgent.choice() as never) ? keptRefusalLine(paidAgent.refusedLine(paidAgent.choice() as never)) : null;
       return {
         choice:paidAgent.choice(), refused:paidAgent.refusedHost(paidAgent.choice() as never), ...(refusedLine !== null && { refusedLine }),
-        ...(loginLine !== null && { loginLine }), available:local && agentReady("claude-code"),
+        ...(loginLine !== null && { loginLine }), ...(paidAgent.locked() && { locked: { earlierKey: earlierKeyOffered() } }), available:local && agentReady("claude-code"),
         codexAvailable:local && agentReady("codex-api"), chatgptConfigured:!!pinnedBinary("codex") || !!findOnPath("codex", spawnPathEnv()),
         ...(images.length > 0 && {images}), ...(profiles.length > 0 && {profiles}),
       };
@@ -1109,6 +1168,13 @@ export function createMarketHost(options: {
           if (!agentReady(choice) || pairedFile() || agentRooms.removing(choice)) throw new Error("This room is unavailable.");
         } finally { if (pendingBusinessLogin === stop) pendingBusinessLogin = undefined; }
       }
+      if (choice === "dsh") {
+        const reader = ownKeys.dsh!;
+        const key = token === undefined && await reader.readAsync();
+        if (!key) throw new LoginRefused(reader.unavailable?.() ?? DSH_LOGIN_MISSING, false);
+        if (!agentReady(choice) || pairedFile() || agentRooms.removing(choice)) throw new Error("This room is unavailable.");
+        return paidAgent.saveOwn(choice, key);
+      }
       // An agent that keeps its own key on this computer: the job reads that one entry, no paste field.
       if (token === undefined) {
         const own = await (ownKeys as Record<string, { readAsync(): Promise<string | null> } | undefined>)[choice]?.readAsync();
@@ -1133,6 +1199,7 @@ export function createMarketHost(options: {
     paidJobKeyMissing: () => {
       const choice = paidAgent.choice();
       if (choice === "core") return paidJobModelNow(paidJobSessionEnv(), options.agencHome()) === null;
+      if (choice === "dsh") return !agentReady(choice) || !ownKeys.dsh!.read();
       return !agentReady(choice) || !(hostHarnessOf(choice) ? paidAgent.hostSession(choice as Exclude<PaidAgentChoice, "core">) : paidAgent.credential());
     },
     earningChoice: {
@@ -1145,7 +1212,7 @@ export function createMarketHost(options: {
         if (room.available) return { available: true };
         return room.canDownload === true
           ? { available: false, reason: room.reason, canDownload: true, bytes: room.bytes, have: room.have, update: room.update }
-          : { available: false, reason: room.reason };
+          : room;
       },
     },
     // The room's system files, downloaded once when the person asks, on Chromium's network stack
@@ -1163,11 +1230,17 @@ export function createMarketHost(options: {
         seen = null;
       },
     },
-    rpcUrl: () => ownRpcUrl(process.env, () => loadSavedConnection(connectionStore()), options.log, agencUrl),
+    rpcUrl: () => ownRpcUrl(marketRpcSource(), () => loadSavedConnection(connectionStore()), options.log, agencUrl),
+    mainnetUsdcTable: mainnetUsdcTable(options.log),
     ownConnection: {
+      agencUrl,
       savedHost: () => savedConnectionHost(userDataPath),
+      locked: () => {
+        const locked = savedConnectionLocked(userDataPath);
+        return locked === null ? null : { earlierKey: locked === "sealed" && earlierKeyOffered() };
+      },
       environmentHost: () => {
-        const url = marketRpcUrl(process.env);
+        const url = marketRpcUrl(marketRpcSource());
         return url === null ? null : connectionHost(url);
       },
       save: (url) => saveConnection(connectionStore(), url),
@@ -1183,6 +1256,7 @@ export function createMarketHost(options: {
     background: () => marketBackgroundManager(process.env),
     backgroundAllowed: (network) => marketBackgroundAllowed(network, process.env),
     onState: options.onState,
+    onPanelRead: options.onPanelRead,
     onEvent: options.onEvent,
     ...(options.onEarning !== undefined ? { onEarning: options.onEarning } : {}),
     ...(options.showMarketSettings !== undefined ? { showMarketSettings: options.showMarketSettings } : {}),
@@ -1203,8 +1277,8 @@ export function createMarketHost(options: {
       if (!answer.ok) throw Object.assign(new Error(answer.error.message), { code: answer.error.code });
       return answer.result;
     };
-    const readLaunch = async (socket: import("node:net").Socket) => walletRoomLaunch(socket, await host.roomWalletPid(),
-      resolveMarketNode(), jobRoomProgram(roomOptions()), rooms);
+    const readLaunch = async (socket: import("node:net").Socket) => walletOrOwnRoomLaunch(socket, await host.roomWalletPid(),
+      () => host.checkingRoom, resolveMarketNode(), jobRoomProgram(roomOptions()), rooms);
     void app.whenReady().then(() => serveChildRooms({
       readLaunch,
       path: join(marketJobRoomsDir(userDataPath), ROOM_HOST_SOCKET),
@@ -1217,7 +1291,7 @@ export function createMarketHost(options: {
     // keys a chat of the person gets (`jobKeys.ts`), from this process's
     // memory, never through a file, argv or the job program's environment.
     const shownKeyNotice = new Set<string>();
-    void app.whenReady().then(() => serveJobKeys({
+    keyDoorReady = app.whenReady().then(() => serveJobKeys({
       readLaunch,
       folder: marketJobRoomsDir(userDataPath),
       // The login, or none with why in plain words for the room to say (never a bare refusal): `doorLogin`.
@@ -1237,8 +1311,13 @@ export function createMarketHost(options: {
       // by chance, and a stranger's never on a sign-in. The person's own job may use their chosen sign-in.
       jobModel: (env, own) => paidJobModelNow(env, options.agencHome(), own),
       log: options.log,
-    })).then((door) => app.once("will-quit", () => void door.close()))
-      .catch((error: unknown) => options.log(`paid jobs cannot get provider keys from Desktop: ${String(error).slice(0, 200)}`));
+    })).then((door) => {
+      app.once("will-quit", () => void door.close());
+      return true;
+    }).catch((error: unknown) => {
+      options.log(`paid jobs cannot get provider keys from Desktop: ${String(error).slice(0, 200)}`);
+      return false;
+    });
   }
   return host;
 }

@@ -9,15 +9,18 @@
 
 import type { ApprovalView, EarnFundingQuote, Money } from "../../../../vendor/agenc-wallet/types.js";
 import { formatUsd } from "../../../../vendor/agenc-wallet/format.js";
-import { outputAgreementFromSpec } from "../../../../vendor/agenc-wallet/job-exchange.js";
-import type { MarketOfferAsk } from "../../../../shared/market.js";
+import { hasNamedFiles } from "./MissingDeliveryFiles.js";
+import { approvalPayerName, usdcSellerFigures, type MarketOfferAsk } from "../../../../shared/market.js";
 import { durationWords, whenWords } from "./plainWords.js";
 import { centsAddingUp, evenedTexts } from "./centsAddUp.js";
 import { approvalSplit, contestRegistration, type SplitLine } from "./approvalSplit.js";
+import { marketDollars } from "../../market.js";
 import { exactSol } from "./DollarsFirst.js";
 
 /** At most this many plain lines under the total. */
 export const MOST_SHORT_LINES = 4;
+
+export const POST_LIMIT_WORDS = "This job is over the agent's spend limit. Approve this job once or decline it.";
 
 /** A money figure in US cents, from the wallet's cents or its exact dollar string; null when it has none. */
 export function centsOf(money: Money | null | undefined): number | null {
@@ -36,12 +39,14 @@ export function centsText(cents: number): string {
 
 /** A money figure in cents, or null. */
 export function moneyText(money: Money | null | undefined): string | null {
+  if (money?.mint) return exactSol(money);
   const cents = centsOf(money);
   return cents === null ? null : centsText(cents);
 }
 
 /** For Details: "$0.67 (0.01 SOL)", dollars in cents with SOL beside them. */
 export function detailMoneyText(money: Money): string {
+  if (money.mint) return exactSol(money);
   const dollars = moneyText(money);
   const sol = exactSol(money);
   return dollars === null ? sol : `${dollars} (${sol})`;
@@ -112,9 +117,12 @@ export function quoteDetailRows(quote: EarnFundingQuote): DetailRow[] {
     ["Stake already held", seller.alreadyStaked],
     ["Stake held until you retire it", seller.lockedStake],
     ["Claim deposits at risk while working", seller.claimDeposits],
+    ["USDC needed for claim deposits", seller.usdcDeposits],
+    ["USDC with the agent", seller.usdcAvailable],
     ["Claim and submission rent, returned", seller.refundableClaimRent],
     ["Registration rent, returned on retirement", seller.registrationRent],
     ["Listing rent, not returned", seller.listingRent],
+    ["Rent held in the agent's USDC account", seller.usdcAccountRent],
     ["Safety check rent, not returned", seller.moderationRent],
     ["First claim record rent", seller.firstClaimRecordRent],
     ["Setup network fees", seller.setupFees],
@@ -155,6 +163,7 @@ export function sellerLines(quote: EarnFundingQuote): ShortLine[] {
   const parts: [string, Money | undefined][] = [
     ["Stake held until you retire it", stake],
     ["Kept as rent and fees", kept],
+    ["USDC account rent", seller.usdcAccountRent],
     ["Reserved for running jobs", reserved],
   ];
   const shown = parts.filter(([, money]) => nonZero(money));
@@ -180,10 +189,11 @@ export function shortOfferCard(ask: MarketOfferAsk): ShortCard {
   const delivery = typeof deliverySecs === "number" && deliverySecs > 0 ? durationWords(deliverySecs) : null;
   const totalMoney = quote?.totalFromMain;
   const totalCents = totalMoney !== undefined ? centsOf(totalMoney) : ask.funding?.fromMainCents ?? null;
-  const total = totalCents === null ? (ask.charged && ask.cost !== null ? `Costs ${centsText(ask.cost)}, not returned` : null)
+  const tokenSetup = quote && usdcSellerFigures(quote);
+  const total = tokenSetup ? `Moves ${tokenSetup.moves} from your main balance` : totalCents === null ? (ask.charged && ask.cost !== null ? `Costs ${centsText(ask.cost)}, not returned` : null)
     : totalCents > 0 ? `Moves ${centsText(totalCents)} from your main balance` : "Moves nothing from your main balance";
   const seller = quote?.sellerFunding;
-  const lines: ShortLine[] = seller && quote ? sellerLines(quote) : quote ? [
+  const lines: ShortLine[] = tokenSetup ? tokenSetup.lines : seller && quote ? sellerLines(quote) : quote ? [
     line("Fees, not returned", sum([quote.listings, quote.checks, quote.transferFee])),
     line("Kept for taking jobs", sum([quote.registration, quote.workingReserve, quote.networkReserve])),
   ].filter(present) : ask.funding ? [
@@ -205,22 +215,34 @@ export function shortOfferCard(ask: MarketOfferAsk): ShortCard {
 
 /** Required-file checks apply in the wallet. Timeout payouts also exist on-chain. */
 export function requiredFileSettlementNote(approval: Pick<ApprovalView, "acceptance" | "terms">): string | null {
+  const named = hasNamedFiles(approval.acceptance);
   if (approval.terms?.admission?.privateInputs) {
-    return "Check your private delivery before the review window closes. Payment can still go through if required files are missing.";
+    return "Check your private delivery before the review window closes." +
+      (named ? " Payment can still go through if required files are missing." : "");
   }
-  try {
-    if (!outputAgreementFromSpec({ acceptance: approval.acceptance })?.requiredFiles.length) return null;
-  } catch {
-    return null;
-  }
+  if (!named) return null;
   if (approval.terms?.contest) {
     return "Review entries before winner selection closes. Contest shares can still be collected if required files are missing.";
   }
-  return "The wallet may pay a network fee to ask for changes. Payment can still go through after the review window if required files are missing.";
+  return "Market may pay a network fee to ask for changes. Payment can still go through after the review window if required files are missing.";
+}
+
+/** Below this the time to look at a delivery stands on the card itself. The wallet asks for every such order of an agent. */
+const BRIEF_REVIEW_SECS = 3_600;
+
+/** Said on the card when there is hardly time to look at the delivery before the provider is paid. */
+export function briefReviewNote({ terms }: Pick<ApprovalView, "terms">): string | null {
+  return !terms || terms.contest || !(terms.reviewWindowSecs < BRIEF_REVIEW_SECS) ? null
+    : `You have ${durationWords(terms.reviewWindowSecs)} to look at the delivery. After that the provider is paid automatically.`;
+}
+
+/** Why a hire inside the agent's own limit asks all the same: nobody named a price for it. */
+export function unpricedNote({ unpriced, agentName }: Pick<ApprovalView, "unpriced" | "agentName">): string | null {
+  return unpriced ? `${agentName}'s limit covers this hire. It asks because it named no price.` : null;
 }
 
 /** The short card for a hire or a request waiting for a yes (`ApprovalView`). */
-export function shortApprovalCard(given: ApprovalView): ShortCard {
+export function shortApprovalCard(given: ApprovalView, movesNow?: Money): ShortCard {
   // The buyer's first cancellation or turn-down record is set aside, and paid only on a cancel or a
   // turn-down (rt6 tester A bug 3: "Moves $1.91" over a $1.73 debit). It is its own line, out of the
   // total and the fees, as Market's own approval card names it.
@@ -234,11 +256,15 @@ export function shortApprovalCard(given: ApprovalView): ShortCard {
   const deadline = request && typeof approval.terms?.deadline === "number" && approval.terms.deadline > 0
     ? `by ${whenWords(approval.terms.deadline * 1000)}` : null;
   const delivery = typeof deliverySecs === "number" && deliverySecs > 0 ? durationWords(deliverySecs) : deadline;
-  const totalMoney = approval.total ?? sum([approval.price, approval.deposits]);
-  const totalText = moneyText(totalMoney);
+  const totalMoney = movesNow ?? approval.total ?? (approval.price.mint ? approval.deposits : sum([approval.price, approval.deposits]));
+  const totalText = marketDollars(totalMoney);
   const fromMain = nonZero(approval.fromMain);
-  const total = totalText === null ? null
-    : fromMain ? `Moves ${moneyText(approval.fromMain) ?? totalText} from your main balance`
+  const from = approvalPayerName(given);
+  const payment = approval.price.mint
+    ? { label: from ? `From ${from}` : "Total", value: `${price} + ${exactSol(totalMoney)}` }
+    : { label: "From your main balance", value: detailMoneyText(approval.fromMain) };
+  const total = approval.price.mint ? payment.value + (from ? ` from ${from}` : "") : totalText === null ? null
+    : fromMain ? `Moves ${totalText} from your main balance`
     : `${totalText} from ${approval.agentName}'s own money`;
   const returned = approval.refundableDeposit ?? (() => {
     const deposits = centsOf(approval.deposits);
@@ -252,17 +278,17 @@ export function shortApprovalCard(given: ApprovalView): ShortCard {
     : approval.terms?.reviewWindowSecs === undefined ? undefined
       : { label: "Paid automatically if left unreviewed for", value: durationWords(approval.terms.reviewWindowSecs) };
   const split = approvalSplit(approval);
-  if (split !== null) return splitApprovalCard(approval, split, { request, price, delivery, total, ifNeeded, review });
+  if (split !== null) return splitApprovalCard({ ...approval, total: totalMoney }, split, { request, price, delivery, total, payment, ifNeeded, review });
   const lines: ShortLine[] = [
-    line("Comes back when the job ends", returned),
+    line("Returns after cleanup", returned),
     line("Fees, not returned", approval.fees),
     approval.marketFee ? line(`Of the ${request ? "reward" : "price"}, up to ${approval.marketFee.bps / 100}% to the marketplace`, approval.marketFee.amount) : null,
     line(IF_NEEDED_LABEL, ifNeeded),
   ].filter(present);
   // The price and the lines under it add up to the total (real test 4 read 0.10 + 1.19 + 0.45 under $1.73).
   // The fee keeps its own rounding, as Market and the wallet history show it; what comes back takes the cent left over.
-  const shownLines = [...lines.filter((entry) => entry.label === "Fees, not returned"), ...lines.filter((entry) => entry.label === "Comes back when the job ends")];
-  const even = shownLines.length > 0 ? evenedTexts(fromMain ? approval.fromMain : totalMoney,
+  const shownLines = [...lines.filter((entry) => entry.label === "Fees, not returned"), ...lines.filter((entry) => entry.label === "Returns after cleanup")];
+  const even = !approval.price.mint && shownLines.length > 0 ? evenedTexts(totalMoney,
     [approval.price, ...shownLines.map((entry) => entry.label === "Fees, not returned" ? approval.fees : returned)], centsOf, centsText) : null;
   // Details say the same cents as the lines above them (rt5 A 4: "Fees, not returned $0.44" over "$0.45").
   const shownText = (money: Money, label: string): string => {
@@ -270,7 +296,7 @@ export function shortApprovalCard(given: ApprovalView): ShortCard {
     return even !== null && at >= 0 ? `${even[at + 1]!} (${exactSol(money)})` : detailMoneyText(money);
   };
   const depositsText = (() => {
-    const back = shownLines.findIndex((entry) => entry.label === "Comes back when the job ends");
+    const back = shownLines.findIndex((entry) => entry.label === "Returns after cleanup");
     const fee = shownLines.findIndex((entry) => entry.label === "Fees, not returned");
     if (even === null || back < 0 || fee < 0) return detailMoneyText(approval.deposits);
     const cents = Math.round(Number(even[back + 1]!.replace(/[^0-9.]/g, "")) * 100) + Math.round(Number(even[fee + 1]!.replace(/[^0-9.]/g, "")) * 100);
@@ -280,8 +306,8 @@ export function shortApprovalCard(given: ApprovalView): ShortCard {
     { label: request ? "Reward" : "Price", value: detailMoneyText(approval.price) },
     { label: "Deposits and fees", value: depositsText },
     { label: "Of that, not returned", value: shownText(approval.fees, "Fees, not returned") },
-    ...(approval.total ? [{ label: "Together", value: detailMoneyText(approval.total) }] : []),
-    { label: "From your main balance", value: detailMoneyText(approval.fromMain) },
+    { label: approval.price.mint ? "SOL needed now" : "Together", value: detailMoneyText(totalMoney) },
+    payment,
     ...(ifNeeded !== undefined ? [{ label: IF_NEEDED_LABEL, value: detailMoneyText(ifNeeded) }] : []),
     ...(review ? [review] : []),
   ];
@@ -298,7 +324,7 @@ export function shortApprovalCard(given: ApprovalView): ShortCard {
  * marketplace record under it, then the share of the price and the record paid only if needed.
  */
 function splitApprovalCard(approval: ApprovalView, split: readonly SplitLine[], at: {
-  request: boolean; price: string | null; delivery: string | null; total: string | null; ifNeeded: Money | undefined; review: DetailRow | undefined;
+  request: boolean; price: string | null; delivery: string | null; total: string | null; payment: DetailRow; ifNeeded: Money | undefined; review: DetailRow | undefined;
 }): ShortCard {
   const byKey = (key: SplitLine["key"]) => split.find((entry) => entry.key === key);
   // A request pays a reward, a hire a price (w11 5: a request card said "Of the price").
@@ -330,8 +356,8 @@ function splitApprovalCard(approval: ApprovalView, split: readonly SplitLine[], 
     ...(approval.marketFee ? [{ label: `Marketplace share, up to ${approval.marketFee.bps / 100}% of the ${at.request ? "reward" : "price"}`, value: detailMoneyText(approval.marketFee.amount) }] : []),
     ...split.map((entry) => ({ label: entry.label, value: detailMoneyText(entry.amount) })),
     ...contestRegistration(approval).map((entry) => ({ label: entry.label, value: detailMoneyText(entry.amount) })),
-    ...(approval.total ? [{ label: "Together", value: detailMoneyText(approval.total) }] : []),
-    { label: "From your main balance", value: detailMoneyText(approval.fromMain) },
+    ...(approval.total ? [{ label: approval.price.mint ? "SOL needed now" : "Together", value: detailMoneyText(approval.total) }] : []),
+    at.payment,
     ...(at.ifNeeded !== undefined ? [{ label: IF_NEEDED_LABEL, value: detailMoneyText(at.ifNeeded) }] : []),
     ...(at.review ? [at.review] : []),
   ];
@@ -339,7 +365,7 @@ function splitApprovalCard(approval: ApprovalView, split: readonly SplitLine[], 
 }
 
 /** The line for the buyer's first cancellation or turn-down record: set aside, not moved. */
-export const IF_NEEDED_LABEL = "First cancellation or turn-down, paid only if needed";
+export const IF_NEEDED_LABEL = "Only if you cancel or turn it down, the first time";
 
 function minus(money: Money, part: Money): Money {
   let lamports = 0n;
@@ -356,7 +382,7 @@ function minus(money: Money, part: Money): Money {
  * and the fees. What comes back is unchanged, since it never held it.
  */
 function withoutIfNeeded(approval: ApprovalView, ifNeeded: Money): ApprovalView {
-  const fromMain = nonZero(approval.fromMain) ? minus(approval.fromMain, ifNeeded) : approval.fromMain;
+  const fromMain = !approval.fromMain?.mint && nonZero(approval.fromMain) ? minus(approval.fromMain, ifNeeded) : approval.fromMain;
   return {
     ...approval,
     deposits: minus(approval.deposits, ifNeeded),

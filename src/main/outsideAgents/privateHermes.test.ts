@@ -373,14 +373,21 @@ describe("a home's gateway, ready", () => {
   it("is ready once its control socket is open in the home, or in its runtime folder named by the home's pointer", async () => {
     const { createServer } = await import("node:net");
     const home = personHome();
-    const desktop = hermes(home);
+    // Give the socket its own short directory, as Desktop does for long home paths.
+    // The macOS temporary directory alone can consume over half of sun_path.
+    const runtimeRoot = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "gw-"));
+    cleanup.push(runtimeRoot);
+    const desktop = hermes(home, { runtimeRoot });
     const made = desktop.prepareHome("oa-5", { provider: "deepseek", model: "m" });
     expect(desktop.gatewayReady(made)).toBe(false);
     // A long home: the socket in the runtime folder, and the pointer Hermes leaves in the home.
     const socket = join(desktop.runtime(made), "hermes-gw-0a1b2c3d4e5f6a7b", "control.sock");
     mkdirSync(join(socket, ".."), { recursive: true });
     const server = createServer();
-    await new Promise<void>(resolve => server.listen(socket, resolve));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socket, resolve);
+    });
     try {
       writeFileSync(join(made, "gateway.sock.path"), socket);
       expect(desktop.gatewayReady(made)).toBe(true);

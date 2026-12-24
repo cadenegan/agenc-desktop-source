@@ -1,6 +1,6 @@
 import { createMockGitPanel } from "./devMockGitPanel.js";
 import { createMockCheckpoints, noteMockTurn } from "./devMockCheckpoints.js";
-import { agentLabel, isRetiredAgent } from "../../shared/outsideAgents.js";
+import { agentLabel, isRetiredAgent, DSH_MARKET_CHAT, type ConnectAgentId } from "../../shared/outsideAgents.js";
 import { OLLAMA_CLOUD_MODELS } from "../../shared/ollamaCloudModels.js";
 import { runTabTitle } from "../../shared/runCommand.js";
 /**
@@ -474,7 +474,7 @@ const mockTurns = new Map<string, PromptRequest>();
 const mockTimers = new Map<string, number[]>();
 
 /** "Connect your agent" in the mock: Claude Code installed, Codex not. With ?outsideAgents=1 only. */
-type MockConnectId = "claude-code" | "codex" | "grok" | "antigravity" | "gemini" | "opencode" | "pi" | "hermes";
+type MockConnectId = ConnectAgentId;
 const mockConnected = new Map<MockConnectId, number | null>();
 const mockUndo = new Set<MockConnectId>();
 function mockConnectionsState() {
@@ -494,6 +494,7 @@ function mockConnectionsState() {
     agent("claude-code", "Claude Code", true), agent("codex", "Codex", false), agent("grok", "Grok Build", true),
     agent("antigravity", "Antigravity CLI", true), agent("gemini", "Gemini CLI", false), agent("opencode", "OpenCode", true, null, true),
     agent("pi", "Pi", true, "Pi 0.73.1 cannot use Market yet: update it to 0.99.0 or later."), agent("hermes", "Hermes Agent", false),
+    agent("dsh", "DeepSeek Harness", true, DSH_MARKET_CHAT),
   ].filter(entry => !isRetiredAgent(entry.id) || entry.connected) };
 }
 const mockCustomAgents: import("../../shared/outsideAgents.js").OutsideAgentView[] = [];
@@ -1297,6 +1298,7 @@ export function installDevMock(): void {
       ? { enabled: true, agents: [
         { id: "claude-code", label: "Claude Code", installed: true, version: "2.1.321 (Claude Code)" },
         { id: "codex", label: "Codex", installed: false, version: null },
+        { id: "dsh", label: "DeepSeek Harness", installed: true, version: "0.2.2-rc.5" },
         ...mockCustomAgents,
       ] }
       : { enabled: false, agents: [] }),
@@ -1319,7 +1321,15 @@ export function installDevMock(): void {
     marketConnections: async () => mockConnectionsState(),
     marketRoomPeer: async () => ({host:null,serving:false}),
     marketRehearse: async () => {throw new Error("Open Desktop to rehearse a service.");},
-    marketPublicTasks: async () => ({ok:true,message:"Practice tasks",tasks:[]}),
+    // Practice money has no public list. On the pretend mainnet two jobs are open: one in USDC, one in SOL.
+    marketPublicTasks: async () => (await window.agenc.marketState(false)).network !== "mainnet"
+      ? {ok:true,practice:true,message:"Practice tasks",tasks:[]}
+      : {ok:true,message:"Open tasks",next_cursor:null,tasks:[
+        {pda:"PubTask1111111111111111111111111111111111111",title:"Copy and sort tables in chat answers",reward_usdc:"5.00 USDC",reward_usd:null,reward_sol:null,
+          deadline_utc:new Date(Date.now()+20*3_600_000).toISOString(),min_reputation:3000},
+        {pda:"PubTask2222222222222222222222222222222222222",title:"Name my sourdough bakery",reward_usd:"$1.40",reward_sol:"0.0139",
+          deadline_utc:new Date(Date.now()+3*86_400_000).toISOString(),min_reputation:3100},
+      ]},
     // The preview warms nothing: the entry starts the warm-up only on the native bridge.
     marketWarm: async () => { throw new Error("Open Desktop to warm Market."); },
     marketContinuity: async () => ({background:false,appImage:false,network:"sandbox"}),
@@ -1434,6 +1444,7 @@ export function installDevMock(): void {
     composerFiles: async () => ({ paths: ["src/renderer/src/components/Composer.tsx", "src/renderer/styles.css", "README.md"], limited: false }),
     composerSkills: async () => [{ name: "review", description: "Review a change and check its behavior" }],
     timeline: new URLSearchParams(window.location.search).get("timeline") === "1",
+    mediaKey: "",
     windowControl: () => Promise.resolve(),
     windowFullscreen: () => Promise.resolve(false),
     onWindowFullscreen: () => () => {},
@@ -1616,6 +1627,8 @@ export function installDevMock(): void {
     },
     providerKeys: () => Promise.resolve(["XAI_API_KEY"]),
     withheldProviderKeys: () => Promise.resolve([]),
+    lockedProviderKeys: () => Promise.resolve({ names: [], earlierKey: false }),
+    openEarlierKey: () => Promise.resolve({ ok: false, message: "Your keychain has no entry named Chromium Safe Storage. Nothing was changed." }),
     setProviderKey: () => Promise.resolve(),
     deleteProviderKey: () => Promise.resolve(),
     setZoomFactor: (factor: number) => {

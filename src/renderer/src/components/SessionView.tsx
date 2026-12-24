@@ -645,9 +645,13 @@ export function SessionView({
   );
 
   const composerFirst = timelineOn && question === undefined;
+  const sentMessages = (): string[] => items.flatMap(item =>
+    item.kind === "user" && item.delivery !== "failed" ? [visibleUserMessageFrom(item.text).text] : []);
+
   const input = question !== undefined ? <AskCard key={question.id} ask={question} panel {...(askActions ? { actions: askActions } : {})} /> : readOnly && running ? null : <Composer
         projectCwd={cwd}
         projectSessionId={session.sessionId}
+        sentMessages={sentMessages}
         running={running}
         whisperAvailable={!readOnly && whisperAvailable}
         whisperPreparing={whisperPreparing}
@@ -693,6 +697,7 @@ export function SessionView({
           pull requests are in the header's workspace and git panel. */}
       {composerFirst && input}
       <Transcript
+        findInChat
         {...(timelineOn && notice?.tone === "error" ? { announcedError: notice.text } : {})}
         {...(timelineOn ? { asks, sentMessage, ...(askActions ? { askActions } : {}), ...(emptyTurnShown && emptyTurnUser !== undefined ? { unanswered: emptyTurnUser.id } : {}) } : {})}
         {...(timelineOn && !readOnly ? { onStopForRecovery, recoveryModel: model ?? undefined, onChangeModel: onOpenModelPicker } : {})}

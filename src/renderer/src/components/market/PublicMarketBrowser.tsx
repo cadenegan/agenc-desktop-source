@@ -6,10 +6,10 @@ import { formatMoney } from "../../../../vendor/agenc-wallet/format.js";
 import type { ServiceView } from "../../../../vendor/agenc-wallet/types.js";
 import { useServices } from "./useServices.js";
 import { ServiceFilters } from "./ServiceFilters.js";
-import { ServiceDetails } from "./ServiceDetails.js";
+import { ServiceDetails, hireable } from "./ServiceDetails.js";
 
 interface PublicTask {
-  pda: string; title: string; reward_usd: string | null; reward_sol: string | null;
+  pda: string; title: string; reward_usd: string | null; reward_sol: string | null; reward_usdc?: string;
   deadline_utc: string | null; min_reputation: number; required_capabilities: string;
 }
 interface TaskPage { ok: boolean; message: string; tasks?: PublicTask[]; next_cursor?: string | null }
@@ -56,11 +56,12 @@ export function PublicMarketBrowser({ readServices, readTasks, readInquiries, on
       <ul>{search.services?.map(row => <li key={row.listing}>
         <button type="button" onClick={() => select(row.listing)}>{row.name}</button> {formatMoney(row.price)}
         {selected === row.listing && (detailError ? <p role="alert">{detailError}</p> : detail?.listing === selected ? <>
-          <ServiceDetails service={detail} showAvailability={!publicClient || !detail.availability} />
-          {publicClient && detail.availability && <ListingInquiry identity={detail.availability.identity} client={publicClient} />}
+          <ServiceDetails service={detail} inquiries={publicClient && detail.availability &&
+            <ListingInquiry identity={detail.availability.identity} client={publicClient} snapshot={detail.availability.heartbeat}
+              hireable={hireable(detail)} />} />
           {detail.availability?.heartbeat?.inquiries && onAskProvider &&
             <button onClick={() => onAskProvider(detail)}>Connect to ask the provider</button>}
-          {detail.deliverySecs !== null && (!detail.state || detail.state === "active") &&
+          {hireable(detail) &&
             <button onClick={() => onSelectService(detail)}>Review hire</button>}
         </> : <p>Reading details…</p>)}
       </li>)}</ul>
@@ -84,7 +85,7 @@ function AvailableTasks({ read, select }: { read: PublicBrowserProps["readTasks"
     {!page ? <p role="status">Reading tasks…</p> : <>
       <p>{page.message}</p>
       {page.tasks?.map(task => <article key={task.pda}><h3>{jobTitle(task.title)}</h3>
-        <p>{[task.reward_usd, task.reward_sol && task.reward_sol + " SOL"].filter(Boolean).join(" · ")}</p>
+        <p>{task.reward_usdc ?? [task.reward_usd, task.reward_sol && task.reward_sol + " SOL"].filter(Boolean).join(" · ")}</p>
         <p>Minimum reputation {task.min_reputation}. Required capabilities {task.required_capabilities}.</p>
         {task.deadline_utc && <p>Claim before {task.deadline_utc}.</p>}
         <button onClick={() => select(task.pda)}>Check worker eligibility</button>

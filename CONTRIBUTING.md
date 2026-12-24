@@ -2,15 +2,9 @@
 
 Thank you for wanting to help. This page says what we can take and how.
 
-## License and CLA
+## License
 
-AgenC Desktop is under the GNU Affero General Public License, version 3 (AGPL-3.0). You license your contribution under AGPL-3.0. Through the CLA you also let Tetsuo.AI Inc. license it under other terms, including commercial ones.
-
-Every contributor signs the [Contributor License Agreement](CLA.md) once. You do it on your first pull request. A check posts a comment. Reply with this sentence:
-
-> I have read the AgenC Desktop CLA and I hereby sign it.
-
-We cannot merge a pull request until the check passes. You keep the copyright in your work.
+AgenC Desktop is under the GNU Affero General Public License, version 3 (AGPL-3.0). You license your contribution under AGPL-3.0.
 
 ## Ways to help now
 
@@ -31,25 +25,25 @@ Open an issue first for anything large, and wait for a reply. Small fixes can go
 3. Add or update a test for it.
 4. Run the checks below. They must pass.
 5. Fill in the pull request form.
-6. Sign the CLA when the check asks.
 
 This repository gets one commit per release, made from our private development repository. So we do not merge your branch as it is. We bring the change into the private repository, and it appears here in the next release.
 
 ## Set up and check
 
-You need Node 26.5.0 and npm 11.
+You need Node 26.15.1 and npm 11.
 
 ```sh
 npm ci --strict-allow-scripts
 node node_modules/electron/install.js
 npm run typecheck
-npm test
 npm run build
+npm run test:files
+npm run test:windows
 ```
 
 The `install.js` line downloads the Electron program. Run it with Node 22, because Node 26 does not unpack it.
 
-Run one test file with `npx vitest run path/to/file.test.ts`.
+The build comes before the tests because some tests read the built app in `out/`. `npm run test:windows` opens windows on your screen, one at a time. `npm run test:files` runs all other tests side by side. Run one test file with `npx vitest run path/to/file.test.ts`.
 
 ## Code style
 

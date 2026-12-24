@@ -258,6 +258,23 @@ function nextUtcMidnight(now: number): number {
   return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() + 1);
 }
 
+/** The reset on a daily proxy refusal, shared by health and display-price reads. */
+export async function agencDailyReset(response: Response, now = Date.now()): Promise<number | null> {
+  if (response.status !== 429) return null;
+  type Refusal = { error?: { code?: unknown; resetAt?: unknown } };
+  let answer: Refusal | null = null;
+  try {
+    answer = JSON.parse(await answerText(response, MAX_ANSWER_BYTES)) as Refusal;
+  } catch {
+    // A proxy can also report exhaustion in its headers.
+  }
+  if (answer?.error?.code !== AGENC_DAILY_LIMIT_CODE && response.headers.get("x-agenc-rpc-daily-remaining") !== "0") return null;
+  const resetAt = typeof answer?.error?.resetAt === "string" ? Date.parse(answer.error.resetAt) : Number.NaN;
+  if (Number.isFinite(resetAt) && resetAt > now) return resetAt;
+  const retryAfter = Number(response.headers.get("retry-after") ?? "");
+  return Number.isFinite(retryAfter) && retryAfter > 0 ? now + retryAfter * 1000 : nextUtcMidnight(now);
+}
+
 /**
  * Ask AgenC's connection once whether this install reached today's limit
  * (`getHealth`, one unit when it is answered; a refused call costs nothing).
@@ -282,23 +299,8 @@ export async function agencLimitReached(
     // The answer's headers carry the server's refresh rates and what is left of today's allowance.
     try { options.onResponse?.(response.headers); } catch { /* a listener never changes the answer */ }
     if (response.ok) return false;
-    if (response.status !== 429) return null;
-    type Refusal = { error?: { code?: unknown; resetAt?: unknown } } | null;
-    let answer: Refusal;
-    try {
-      answer = JSON.parse(await answerText(response, MAX_ANSWER_BYTES)) as Refusal;
-    } catch {
-      return null;
-    }
-    if (answer?.error?.code !== AGENC_DAILY_LIMIT_CODE) return null;
-    const resetAt = typeof answer.error.resetAt === "string" ? Date.parse(answer.error.resetAt) : Number.NaN;
-    const retryAfter = Number(response.headers.get("retry-after") ?? "");
-    const until = Number.isFinite(resetAt) && resetAt > now()
-      ? resetAt
-      : Number.isFinite(retryAfter) && retryAfter > 0
-        ? now() + retryAfter * 1000
-        : nextUtcMidnight(now());
-    return { until };
+    const until = await agencDailyReset(response, now());
+    return until === null ? null : { until };
   } catch {
     return null;
   } finally {
@@ -404,6 +406,20 @@ export function savedConnectionHost(userDataPath: string): string | null {
   return readStored(userDataPath)?.host ?? null;
 }
 
+/** The kept address that did not open when Market last wanted it, as its profile's file holds it. */
+let notOpened: { readonly userDataPath: string; readonly sealed: string } | null = null;
+
+/**
+ * Whether the address kept for this profile did not open when Market last wanted it: another key sealed it, or the OS
+ * keychain did not hand it out. Null while it opened, and before anything wanted it: Settings asks this, and must not
+ * unlock anything by itself.
+ */
+export function savedConnectionLocked(userDataPath: string): "sealed" | "keychain" | null {
+  const stored = readStored(userDataPath);
+  if (stored === null || notOpened?.userDataPath !== userDataPath || notOpened.sealed !== stored.sealed) return null;
+  return inKeychain(stored) ? "keychain" : "sealed";
+}
+
 /**
  * The address kept for this profile, or null when there is none. Throws
  * {@link MarketConnectionError} when one is kept but cannot be read back.
@@ -421,10 +437,13 @@ export function loadSavedConnection(options: ConnectionStoreOptions): string | n
   } catch {
     url = undefined;
   }
-  if (url === undefined) {
+  // With another key it can also open to noise.
+  if (url === undefined || !/^https:\/\//i.test(url)) {
+    notOpened = { userDataPath: options.userDataPath, sealed: stored.sealed };
     throw new MarketConnectionError("Your own Solana connection could not be read from this computer's secure storage.");
   }
-  return /^https:\/\//i.test(url) ? url : null;
+  notOpened = null;
+  return url;
 }
 
 /**

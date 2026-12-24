@@ -3,13 +3,14 @@
  * with the app closed: only paths and a few plain settings, never a secret,
  * under a name of this profile's own.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { marketBackgroundAllowed, marketBackgroundManager } from "./marketBoot.js";
 import {
   backgroundName,
+  forgetEarlierFiles,
   launchdManager,
   launchdPlist,
   personServiceManager,
@@ -66,6 +67,39 @@ describe("the background service's name and sockets", () => {
   });
 });
 
+describe("what earlier background wallets left behind", () => {
+  const ID = "-01234567-89ab-cdef-0123-456789abcdef";
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("goes after two weeks, and nothing else in the folder does", () => {
+    const folder = mkdtempSync(join(tmpdir(), "agenc-earlier-"));
+    try {
+      const now = Date.now();
+      const put = (file: string, days: number): string => {
+        writeFileSync(join(folder, file), "x", { mode: 0o600 });
+        utimesSync(join(folder, file), (now - days * DAY) / 1000, (now - days * DAY) / 1000);
+        return file;
+      };
+      const running = `${SPEC.name}${ID}`;
+      const old = [put(`${SPEC.name}.log`, 15), put(`${SPEC.name}.plist`, 15), put(`${SPEC.name}.connection`, 40),
+        put(`${SPEC.name}${ID.replace("0", "9")}.log`, 15)];
+      const kept = [
+        put(`${running}.log`, 90), put(`${running}.plist`, 90), put(`${running}.connection`, 90),
+        put(`${SPEC.name}${ID.replace("0", "8")}.log`, 13),
+        put("ai.tetsuo.agenc-market.ffffffffffffffff.log", 90),
+        put(`${SPEC.name}.pid`, 90), put("vault.json", 90), put("notes.log", 90),
+      ];
+      mkdirSync(join(folder, `${SPEC.name}${ID.replace("0", "7")}.log`));
+      expect(forgetEarlierFiles({ name: running, folder }, now).sort()).toEqual(old.sort());
+      expect(readdirSync(folder).sort()).toEqual([...kept, `${SPEC.name}${ID.replace("0", "7")}.log`].sort());
+      expect(forgetEarlierFiles({ name: "something-else", folder }, now)).toEqual([]);
+      expect(forgetEarlierFiles({ name: running, folder: join(folder, "missing") }, now)).toEqual([]);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("asking the service manager", () => {
   it("never holds up the app while a system tool answers", async () => {
     let ticked = false;
@@ -99,6 +133,8 @@ describe("on Linux", () => {
       ]),
     );
     expect(args.slice(args.indexOf("--") + 1)).toEqual(SPEC.command);
+    // The session's own Node settings stop here: the unit names each one empty.
+    expect(args).toEqual(expect.arrayContaining(["--setenv=NODE_OPTIONS=", "--setenv=NODE_COMPILE_CACHE=", "--setenv=OPENSSL_CONF="]));
     // Nothing is written into the person's start-up configuration.
     expect(args.join(" ")).not.toMatch(/enable|WantedBy|default\.target/);
   });
@@ -202,6 +238,7 @@ describe("on macOS", () => {
     expect(plist).toBe(launchdPlist(spec));
     expect(plist).toContain(`<string>${spec.name}</string>`);
     expect(plist).toContain("<key>SuccessfulExit</key>\n    <false/>");
+    for (const name of ["NODE_OPTIONS", "NODE_COMPILE_CACHE", "OPENSSL_CONF"]) expect(plist).toContain(`<key>${name}</key>\n    <string></string>`);
     expect(plist).toContain(`<string>${join(folder, `${spec.name}.log`)}</string>`);
     expect(await manager.running(spec)).toBe(true);
     await manager.stop(spec);

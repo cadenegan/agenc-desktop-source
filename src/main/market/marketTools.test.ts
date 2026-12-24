@@ -9,8 +9,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PortableOffers } from "./portableOffer.js";
+import { chatCards } from "./chatCards.js";
 import { installDesktopSchemaBoundary } from "../desktopSchemaBoundary.js";
 import { WalletClientError, type WalletClient } from "../../vendor/agenc-wallet/socket-client.js";
+import { USDC_MINT } from "../../vendor/agenc-wallet/format.js";
 import { MARKET_TOOLS } from "../../vendor/agenc-wallet/tools.js";
 import type { JobStatus, JobView, ServiceView } from "../../vendor/agenc-wallet/types.js";
 import {
@@ -26,13 +28,14 @@ import {
   spendAsk,
   type MarketToolHost,
 } from "./marketTools.js";
-import type { MarketOffersApi, OfferToolArgs } from "./marketOffers.js";
+import { MAX_OPEN_CALLS, type MarketOffersApi, type OfferToolArgs } from "./marketOffers.js";
 import { BOOK_FULL, BOOK_UNREADABLE, callKey, MarketCallBook, NOT_SAVED } from "./marketCalls.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const usd = (cents: number) => ({ lamports: String(cents * 100_000), usdCents: cents });
+const usdc = (units: string) => ({ mint: USDC_MINT, decimals: 6, units, lamports: units, usdCents: null });
 const SERVICE: ServiceView = {
   listing: "FakeListing111111111111111111111111111111111",
   name: "Haiku Writer",
@@ -71,7 +74,7 @@ afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
 
-async function session(host: MarketToolHost, options: { readonly guidanceInDescriptions?: boolean; readonly bindingValid?: () => boolean; readonly sessionId?: string } = {}) {
+async function session(host: MarketToolHost, options: { readonly guidanceInDescriptions?: boolean; readonly bindingValid?: () => boolean; readonly sessionId?: string; readonly chatSession?: string } = {}) {
   const server = new McpServer({ name: "agenc-desktop-control", version: "1.0.0" });
   installDesktopSchemaBoundary(server);
   registerMarketTools(server, host, null, options);
@@ -116,6 +119,11 @@ describe("market tools on the session tool server", () => {
     expect([...MARKET_TOOL_NAMES].sort()).toEqual([...MARKET_TOOLS.map((tool) => tool.name), "market_balance", "market_offer", "market_open_tasks", "market_work", "market_inquiry","market_job"].sort());
     for (const spec of MARKET_TOOLS) {
       const declared = Object.keys((spec.inputSchema.properties ?? {}) as object).sort();
+      // Desktop also supports the previous wallet client until its bundled copy is refreshed.
+      if (spec.name === "market_hire") {
+        for (const key of ["currency", "price_mint", "price_units", "price_decimals"])
+          if (!declared.includes(key)) declared.push(key);
+      }
       expect(Object.keys(marketToolShapes[spec.name]).sort()).toEqual(declared.sort());
       const listed = tools.find((tool) => tool.name === spec.name)!;
       expect(listed.annotations?.readOnlyHint).toBe(spec.readOnly);
@@ -125,6 +133,103 @@ describe("market tools on the session tool server", () => {
     expect(Object.keys(balance.inputSchema.properties ?? {})).toEqual([]);
     expect(balance.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
     expect(balance.description).toBe(MARKET_BALANCE_TOOL.description);
+  });
+
+  it.each([true, false])("advertises USDC and posts the exact amount as the bound agent (Core guidance %s)", async (guidanceInDescriptions) => {
+    const calls: [string, unknown][] = [];
+    const price = usdc("25000001");
+    const client = await session({ ...walletWith(async (method, params) => {
+      calls.push([method, params]);
+      return { job: { ...job("job_1", "waiting", null), kind: "request", price }, approval: null };
+    }), calls: new MarketCallBook(null) }, { guidanceInDescriptions });
+    const post = (await client.listTools()).tools.find(tool => tool.name === "market_post")!;
+    expect(MARKET_TOOL_POINTER).toMatch(/market_post.*USDC/);
+    expect(post.description).toContain("reward_usdc");
+    expect(post.inputSchema.properties).toMatchObject({
+      currency: { enum: ["SOL", "USDC"] }, reward_usdc: { type: "string" }, reward_usd: { type: "number" },
+    });
+    const args = { request: "A poem", currency: "USDC", reward_usdc: "25.000001" };
+    expect(textOf(await client.callTool({ name: "market_post", arguments: args })).ok).toBe(true);
+    expect(calls).toEqual([["market.post", expect.objectContaining({
+      agentId: "agent_1", request: args.request, reward: { mint: USDC_MINT, decimals: 6, units: "25000001" },
+    })]]);
+    for (const change of [{ contest_entries: 2 }, { reward_usdc: 25 }, { reward_usdc: "0.0000001" }, { reward_usd: 25 }]) {
+      expect((await client.callTool({ name: "market_post", arguments: { ...args, ...change } })).isError).toBe(true);
+    }
+    expect(calls).toHaveLength(1);
+  });
+
+  it("copies the USDC listing to a main balance hire and binds the call to that price", async () => {
+    const calls: [string, unknown][] = [];
+    const price = usdc("1000001");
+    const service = { ...SERVICE, maxOpenJobs: 1, price, marketFee: { bps: 500, amount: usdc("50000") } };
+    const waiting = { ...job("order", "needs_approval", null), price, approvalInMarket: true };
+    const approval = { id: "card", agentId: "agent_1", agentName: "Ada", price, service, deposits: usd(1), fromMain: usd(1) };
+    const client = await session({ ...walletWith(async (method, params) => {
+      calls.push([method, params]);
+      if (method === "market.find") return { services: [service], total: 1, networkFee: usd(1) };
+      return method === "market.hire" ? { job: waiting, approval } : { job: waiting, decided: false };
+    }), calls: new MarketCallBook(null) }, { sessionId: "usdc-hire" });
+    const found = textOf(await client.callTool({ name: "market_find", arguments: {} }));
+    const priceFields = { currency: "USDC", price_mint: USDC_MINT, price_units: "1000001", price_decimals: 6 };
+    expect(found.services).toMatchObject([{ ...priceFields, price: "1.000001 USDC" }]);
+    expect(JSON.stringify(found.services)).not.toContain("price_lamports");
+    const publicClient = await session({
+      ...walletWith(async () => { throw new Error("No agent connection needed"); }),
+      callScope: () => "mainnet",
+      publicSearch: async () => ({ services: [service], total: 1, networkFee: usd(1) }),
+    });
+    const publicResult = textOf(await publicClient.callTool({ name: "market_find", arguments: {} }));
+    expect(publicResult.services).toEqual(found.services);
+    const args = { ...priceFields, service: service.listing, request: "A poem.", max_price_usd: 2 };
+    const hire = (over = {}) => client.callTool({ name: "market_hire", arguments: { ...args, ...over }, _meta: { "agenccode/toolUseId": "buy" } });
+    expect(textOf(await hire())).toMatchObject({ ok: true, paid_from: "main_balance",
+      card_figures: { moves: "1.000001 USDC + 0.0001 SOL", from: "your main balance" } });
+    expect(calls[1]).toEqual(["market.hire", expect.objectContaining({ expectedMint: USDC_MINT, expectedPriceLamports: "1000001",
+      agentId: "agent_1", maxPriceCents: 200 })]);
+    expect(calls[2]?.[0]).toBe("approvals.wait");
+    expect((await hire({ price_units: "1000002" })).isError).toBe(true);
+    expect(calls).toHaveLength(3);
+    expect(spendAsk("market_hire", args)).not.toBe(spendAsk("market_hire", { ...args, price_mint: "other" }));
+  });
+
+  it("never passes an incomplete or conflicting token hire to the wallet", async () => {
+    const call = vi.fn(async () => ({ job: job("order", "waiting", 20), approval: null }));
+    const client = await session(walletWith(call));
+    for (const fields of [{ currency: "USDC" }, { price_mint: USDC_MINT }, { price_units: "1" },
+      { price_mint: USDC_MINT, price_units: "18446744073709551616" },
+      { price_mint: USDC_MINT, price_units: "1", currency: "SOL" }, { price_mint: USDC_MINT, price_units: "1", price_decimals: 9 }]) {
+      expect((await client.callTool({ name: "market_hire", arguments: { service: SERVICE.listing, request: "A poem.", ...fields } })).isError).toBe(true);
+    }
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("keeps the SOL retry key and distinguishes USDC down to one base unit", () => {
+    const ask = (args: Record<string, unknown>) => spendAsk("market_post", { request: "A poem", ...args });
+    const sol = ask({ reward_usd: 25 });
+    expect(ask({ currency: "SOL", reward_usd: 25 })).toBe(sol);
+    const usdcAsk = ask({ currency: "USDC", reward_usdc: "25.00" });
+    expect(ask({ currency: "USDC", reward_usdc: "25" })).toBe(usdcAsk);
+    expect(usdcAsk).not.toBe(sol);
+    expect(ask({ currency: "USDC", reward_usdc: "25.000001" })).not.toBe(usdcAsk);
+  });
+
+  it("names the limit, USDC reward, SOL costs and paying agent in the chat approval", async () => {
+    const price = usdc("25000001");
+    const waiting = { ...job("job_1", "needs_approval", null), kind: "request", price, approvalInMarket: false };
+    const approval = { id: "ok_1", agentId: "agent_1", agentName: "Ada", price, service: null, deposits: usd(1), fees: usd(1), fromMain: usd(0), spendLimitExceeded: true };
+    const client = await session({ ...walletWith(async method => method === "market.post"
+      ? { job: waiting, approval } : { job: waiting, decided: false }), calls: new MarketCallBook(null) });
+    const result = textOf(await client.callTool({ name: "market_post", arguments: {
+      request: "A poem", currency: "USDC", reward_usdc: "25.000001",
+    } }));
+    expect(result.message).toMatch(/approve 25\.000001 USDC.*spend limit.*Waiting for you in Market/);
+    const from = "Ada's own money";
+    expect(result.message).toContain(`If they approve, the USDC comes from ${from}, not from the person's main balance.`);
+    expect(result.message).toContain("Fees and rent use SOL.");
+    expect(result).toMatchObject({
+      paid_from: "agent_own_money", card_figures: { moves: "25.000001 USDC + 0.0001 SOL", from },
+    });
   });
 
   it("passes a contest from chat and drafts the selected entry for the person's review in Jobs", async () => {
@@ -318,16 +423,22 @@ describe("market tools on the session tool server", () => {
     });
   });
 
-  it("does not claim a hire changed nothing when the connection closed after it went out", async () => {
-    const lost = walletWith(async () => {
-      throw new WalletClientError("NETWORK", "The wallet service closed the connection.");
+  // In the words of the client in this app, and in those of a version before.
+  it.each(["Market closed the connection.", "The wallet service closed the connection."])("does not claim a hire changed nothing when the connection closed after it went out: %s", async (closed) => {
+    let sent = 0;
+    const lost = walletWith(async (method) => {
+      if (method === "market.hire") sent++;
+      throw new WalletClientError("NETWORK", closed);
     });
-    const call = { name: "market_hire", arguments: { service: SERVICE.listing, request: "A haiku." }, _meta: { "agenccode/toolUseId": "t3" } };
+    // Each spelling is a call of its own: the book of calls keeps one that went out unanswered.
+    const call = { name: "market_hire", arguments: { service: SERVICE.listing, request: "A haiku." }, _meta: { "agenccode/toolUseId": `t3 ${closed}` } };
     const result = await (await session(lost, { sessionId: "chat-1" })).callTool(call);
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatchObject({ ok: false, outcome: "unknown" });
     expect(textOf(result).message).toBe("Market did not say whether this went through. Call market_status to see your jobs before you hire or post anew.");
     expect(result._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+    // Silence is no refusal: the order is not sent a second time by itself.
+    expect(sent).toBe(1);
     // Where the wallet keeps one job per key, the same call may be asked again in a while.
     const kept = await (await session({ ...lost, oneJobPerKey: () => true }, { sessionId: "chat-2" })).callTool(call);
     expect(textOf(kept).message).toBe("Market did not say whether this went through. This call makes at most one job, never two. Call market_status to see your jobs before you ask again.");
@@ -421,11 +532,11 @@ describe("market tools on the session tool server", () => {
     const client = await session({ ...walletWith(wallet.call), calls: book, callScope: () => "mainnet" }, { sessionId: "chat-1" });
     const call = { name: "market_hire", arguments: { service: SERVICE.listing, request: "A haiku." }, _meta: { "agenccode/toolUseId": "approve-1" } };
     const waiting = textOf(await client.callTool(call));
-    expect(String(waiting.message)).toContain("nothing is spent before their yes");
+    expect(String(waiting.message)).toContain("Nothing is spent before their yes");
     // The user says yes in Market; the call is asked again.
     wallet.approveAll();
     const after = textOf(await client.callTool(call));
-    expect(String(after.message)).not.toMatch(/Nothing has been spent|nothing is spent before their yes/);
+    expect(String(after.message)).not.toMatch(/Nothing has been spent|Nothing is spent before their yes/);
     expect((after.job as { status: string }).status).toBe("starting");
     expect(wallet.hires()).toHaveLength(1);
     expect(wallet.jobCount()).toBe(1);
@@ -690,13 +801,32 @@ describe("market tools on the session tool server", () => {
     expect(textOf(balance).message).toMatch(/Open Market in the sidebar/);
     expect((balance._meta as Record<string, { disposition: string }>)["agenc.desktopControl.effect"]?.disposition).toBe("confirmed_no_effect");
   });
+
+  it("reports a result awaiting submission and an entered contest in both list and single status", async () => {
+    const ready = { ...job("ready", "working", 20, "working"), resultReady: true };
+    const entry = { ...job("entered", "delivered", 40, "working"), terms: { contest: { maxEntries: 2 } } };
+    const rows = [ready, entry, { ...ready, id: "sending", sending: "submit", statusText: "Submitting." },
+      { ...ready, id: "expired", marketplaceDeadline: 1 }];
+    const client = await session(walletWith(async (method, params) => {
+      if (method === "jobs.list") return { jobs: rows };
+      if (method === "jobs.get") return { job: rows.find(row => row.id === (params as { jobId: string }).jobId) };
+      throw new Error(method);
+    }));
+    const status = async (job_id?: string) => textOf(await client.callTool({ name: "market_status", arguments: { job_id } }));
+    const list = (await status()).jobs as { status_text: string }[];
+    expect(list[0].status_text).toMatch(/ready.*submit.*Market/i);
+    expect(list[1].status_text).toMatch(/entry.*settlement/i);
+    expect(list[2].status_text).toBe("Submitting.");
+    expect(list[3].status_text).not.toContain("ready");
+    for (const [i, row] of [ready, entry].entries()) expect((await status(row.id)).message).toBe(list[i].status_text);
+  });
 });
 
 function job(id: string, status: JobStatus, cents: number | null, role: JobView["role"] = "buying"): JobView {
   return {
     id, role, kind: "hire", agentId: "agent_1", title: `Job ${id}`, request: "A haiku.", acceptance: [],
     price: { lamports: String((cents ?? 7) * 100_000), usdCents: cents }, status, statusText: status,
-    createdAt: 1, updatedAt: 1, task: null, listing: null, provider: null, result: null,
+    createdAt: 1, updatedAt: 1, task: status === "needs_approval" ? null : id, listing: null, provider: null, result: null,
     autoApproveAt: null, autoRefundAt: null, reviewEndsAt: null, turnDown: null, canDispute: false,
     canApprove: false, canAskChanges: false, canRefund: false, canRate: false, rating: null, ratingCost: null,
     turnDownRecorded: false, firstRecordCost: null, receiptUrl: null, error: null,
@@ -704,6 +834,20 @@ function job(id: string, status: JobStatus, cents: number | null, role: JobView[
 }
 
 describe("market_balance", () => {
+  it("sums funded jobs by currency without rounding or counting an unconfirmed start", async () => {
+    const funded = (id: string, units: string) => ({ ...job(id, "working", null), task: id, price: usdc(units) });
+    const client = await session(walletWith(async () => ({ jobs: [
+      funded("large", "9007199254740993"), { ...funded("small", "8"), status: "starting", hiredAt: 123 },
+      { ...job("native", "waiting", null), task: "native", price: { lamports: "1000000001", usdCents: null } },
+      { ...funded("unconfirmed", "999"), status: "starting" }, { ...funded("paid", "999"), status: "paid" },
+      { ...funded("seller", "999"), role: "working" }, job("pending", "needs_approval", 30),
+    ] })));
+    const result = textOf(await client.callTool({ name: "market_balance", arguments: {} }));
+    expect(result).toMatchObject({ held_sol: "1.000000001 SOL", held_usdc: "9007199254.741001 USDC",
+      jobs_holding_money: 3, waiting_for_the_user: 1 });
+    expect(result.message).toContain("9007199254.741001 USDC");
+    expect(result.message).toContain("1.000000001 SOL");
+  });
   it("reads only the agent's own jobs, in dollars, and sends the user to Market for the balance", async () => {
     const calls: Array<[string, unknown]> = [];
     const client = await session(
@@ -722,7 +866,7 @@ describe("market_balance", () => {
     const body = textOf(result);
     expect(body).toMatchObject({
       ok: true,
-      held_in_jobs: "$1.60",
+      held_in_jobs: "$1.60", held_sol: "0.016 SOL", held_usdc: "0.00 USDC",
       jobs_holding_money: 3,
       waiting_for_the_user: 1,
       balance_shown_in: "Market in the sidebar, on Home",
@@ -732,8 +876,8 @@ describe("market_balance", () => {
       "The user's balance, and this agent's own money and what it may still spend today, are shown in Market in the sidebar, on Home. " +
       "These tools cannot read those figures: tell the user where to see them, and never guess one.",
     );
-    // In the person's words: dollars, never lamports, SOL, signatures or network names, and no long dash.
-    expect(JSON.stringify(body)).not.toMatch(/lamport|\bSOL\b|signature|mainnet|devnet|solana|\u2014/i);
+    // Currency labels and decimal totals are public. Keep internal units and signatures out.
+    expect(JSON.stringify(body)).not.toMatch(/lamport|signature|mainnet|devnet|solana|\u2014/i);
   });
 
   it("says there is nothing held, and never makes up a figure it has no dollar price for", async () => {
@@ -748,9 +892,9 @@ describe("market_balance", () => {
 
     const unpriced = await session(walletWith(async () => ({ jobs: [job("x", "working", null), job("y", "waiting", 30)] })));
     const unknown = textOf(await unpriced.callTool({ name: "market_balance", arguments: {} }));
-    expect(unknown).toMatchObject({ ok: true, held_in_jobs: null, jobs_holding_money: 2 });
-    expect(unknown.message).toMatch(/money held in 2 jobs that are not finished \(Market shows how much\)/);
-    expect(JSON.stringify(unknown)).not.toMatch(/SOL|lamport/);
+    expect(unknown).toMatchObject({ ok: true, held_in_jobs: "0.0037 SOL", jobs_holding_money: 2 });
+    expect(unknown.message).toContain("0.0037 SOL held in 2 jobs");
+    expect(JSON.stringify(unknown)).not.toMatch(/lamport/);
   });
 
   it("passes a wallet refusal on as having changed nothing", async () => {
@@ -768,6 +912,23 @@ describe("market_balance", () => {
     });
   });
 
+  it("lets a dsh chat draft a service and request its paid job room through the same Market connection", async () => {
+    const run = vi.fn<MarketOffersApi["run"]>(async () => ({ ok: true, outcome: "draft", message: "Saved." }));
+    const request = vi.fn<NonNullable<MarketToolHost["workerSetup"]>["request"]>(async agentId => ({
+      id: "paid:" + agentId + ":dsh", agentId, name: "DeepSeek Harness", recipient: "practice", network: "sandbox",
+      room: { downloadBytes: 0, switchOn: false }, funding: null,
+      paid: { agent: "dsh", name: "DeepSeek Harness", roomMissing: true, roomBytes: 100, choose: true,
+        uses: "Paid jobs use your dsh login on this computer." },
+    }));
+    const client = await session({ ...walletWith(async () => ({})), offers: { run }, workerSetup: { request } });
+    const create = { action: "create", name: "Review", description: "Correct the supplied text.", price_usd: 1 };
+    expect(textOf(await client.callTool({ name: "market_offer", arguments: create }))).toMatchObject({ outcome: "draft" });
+    expect(run).toHaveBeenCalledWith("agent_1", create, expect.anything());
+    const setup = await client.callTool({ name: "market_work", arguments: { action: "setup", agent: "dsh" } });
+    expect(textOf(setup)).toMatchObject({ outcome: "waiting", message: expect.stringContaining("dsh login") });
+    expect(request).toHaveBeenCalledExactlyOnceWith("agent_1", "dsh");
+  });
+
   it("lets the chat's agent manage its own services with market_offer, as the agent its connection acts for", async () => {
     const runs: Array<[string, OfferToolArgs, string | undefined, boolean | undefined]> = [];
     let bound = true;
@@ -780,13 +941,13 @@ describe("market_balance", () => {
     const client = await session({ ...walletWith(async () => ({})), offers }, { guidanceInDescriptions: true, bindingValid: () => bound, sessionId: "chat-1" });
     const listed = (await client.listTools()).tools.find((tool) => tool.name === "market_offer")!;
     expect(listed.annotations).toMatchObject({ readOnlyHint: false });
-    expect(Object.keys(listed.inputSchema.properties ?? {}).sort()).toEqual(["action", "category", "delivery_seconds", "delivery_secs", "description", "draft", "draft_id", "inputs", "max_open_jobs", "name", "operation_id", "operator", "operator_fee_bps", "outputs", "price_lamports", "price_usd", "service", "service_pin", "tags"]);
+    expect(Object.keys(listed.inputSchema.properties ?? {}).sort()).toEqual(["action", "category", "delivery_seconds", "delivery_secs", "description", "draft", "draft_id", "inputs", "max_open_jobs", "name", "operation_id", "operator", "operator_fee_bps", "outputs", "price_lamports", "price_usd", "price_usdc", "service", "service_pin", "tags"]);
     expect(listed.description).toContain(MARKET_OFFER_TOOL.description);
     for (const said of ["public: anyone can read them", "costs a fee once that does not come back",
-      "Every change needs the user's approval on its card in this chat (also in Market), and nothing is sent before it",
-      "the card shows the user what the change moves from their main balance, in dollars, before they answer",
+      "Every change needs the user's approval under Waiting for you in Market. Nothing is sent before it",
+      "Check the price and setup costs on the card. USDC services need USDC deposits and SOL for fees and rent.",
       "call market_offer with action list, which says Live, their no, or what went wrong",
-      "tell the user what you asked for, its price and what it costs", MARKET_ONLY_WALLET]) {
+      "Every change needs the user's approval. Tell the user what you asked for, its price and what it costs", MARKET_ONLY_WALLET]) {
       expect(listed.description).toContain(said);
     }
     expect(listed.description).not.toContain("—");
@@ -925,24 +1086,454 @@ function keyedWallet(options: { readonly needsApproval?: boolean; readonly refus
   };
 }
 
-describe("rt5 item 5 and bug 3: the card is in this chat, and a declined post never blocks the next", () => {
-  it("never sends an agent to the Market panel: descriptions, instructions and the waiting answer name the card in this chat", async () => {
+describe("busy Solana connection during a chat purchase", () => {
+  const hire = { name: "market_hire", arguments: { service: SERVICE.listing, request: "A haiku.", max_price_usd: 2 },
+    _meta: { "agenccode/toolUseId": "hire" } };
+  const post = { name: "market_post", arguments: { request: "A haiku.", reward_usd: 2 },
+    _meta: { "agenccode/toolUseId": "post" } };
+  const key = (id: string) => callKey("mainnet", "agent_1", "busy:" + id);
+  const busy = (retryAt?: number) => new WalletClientError("NETWORK", "Market could not reach the network.", undefined, retryAt);
+  const options = { sessionId: "busy" };
+  const connect = (call: Parameters<typeof walletWith>[0], calls = new MarketCallBook(null), oneJobPerKey = true) =>
+    session({ ...walletWith(call), calls, oneJobPerKey: () => oneJobPerKey }, options);
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each(["restored during the call", "wrong chat", "broken ID", "two keys", "missing terms"])("does not post again after an unreadable operation lookup (%s)", async fault => {
+    const folder = mkdtempSync(join(tmpdir(), "agenc-op-"));
+    closers.push(async () => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, "calls.json");
+    const wallet = keyedWallet();
+    const args = { ...post.arguments, operation_id: "6f1c2a8e-7b9d-4c3e-9a1f-2b3c4d5e6f70" };
+    const send = (id: string) => ({ ...post, arguments: args, _meta: { "agenccode/toolUseId": id } });
+    const first = await connect(wallet.call, new MarketCallBook(file));
+    expect(textOf(await first.callTool(send("one")))).toMatchObject({ ok: true });
+    const saved = readFileSync(file, "utf8");
+    const damaged = JSON.parse(saved);
+    const entry = damaged.calls[0];
+    if (fault === "wrong chat") entry.operation = "other:" + args.operation_id;
+    if (fault === "broken ID") entry.operation = "busy:broken";
+    if (fault === "missing terms") {
+      delete entry.ask;
+      args.reward_usd = 3;
+    }
+    if (fault === "two keys") damaged.calls.push({ ...entry, key: key("other"), callId: "busy:other" });
+    writeFileSync(file, fault === "restored during the call" ? "{" : JSON.stringify(damaged));
+    const book = new MarketCallBook(file);
+    if (fault === "restored during the call") {
+      const read = book.usable.bind(book);
+      vi.spyOn(book, "usable").mockImplementationOnce(network => {
+        const usable = read(network);
+        writeFileSync(file, saved);
+        return usable;
+      });
+    }
+    const again = await connect(wallet.call, book);
+    const answer = textOf(await again.callTool(send("two")));
+    expect(wallet.jobCount()).toBe(1);
+    expect(answer).toMatchObject({ ok: false, outcome: "unknown", message: BOOK_UNREADABLE });
+    writeFileSync(file, saved);
+    args.reward_usd = post.arguments.reward_usd;
+    expect(textOf(await again.callTool(send("three")))).toMatchObject({ ok: true, job: { job_id: "job_1" } });
+    expect(wallet.posts()).toHaveLength(1);
+  });
+
+  it.each([hire, post])("does not repeat a $name without call metadata when its record returns during lookup", async tool => {
+    const folder = mkdtempSync(join(tmpdir(), "agenc-op-"));
+    closers.push(async () => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, "calls.json");
+    const wallet = keyedWallet();
+    const request = { name: tool.name, arguments: tool.arguments };
+    const first = await connect(wallet.call, new MarketCallBook(file));
+    expect(textOf(await first.callTool(request))).toMatchObject({ ok: true, job: { job_id: "job_1" } });
+    const saved = readFileSync(file, "utf8");
+    writeFileSync(file, "{");
+    const book = new MarketCallBook(file);
+    const read = book.usable.bind(book);
+    vi.spyOn(book, "usable").mockImplementationOnce(network => {
+      const usable = read(network);
+      writeFileSync(file, saved);
+      return usable;
+    });
+    const again = await connect(wallet.call, book);
+    const answer = textOf(await again.callTool(request));
+    expect(wallet.jobCount()).toBe(1);
+    expect(answer).toMatchObject({ ok: false, outcome: "unknown", message: BOOK_UNREADABLE });
+    expect(textOf(await again.callTool(request))).toMatchObject({ ok: true, job: { job_id: "job_1" } });
+    expect(wallet.jobCount()).toBe(1);
+  });
+
+  it.each([1, MAX_OPEN_CALLS])("keeps taking orders after %i refused hires with only operation IDs", async count => {
+    const folder = mkdtempSync(join(tmpdir(), "agenc-op-"));
+    closers.push(async () => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, "calls.json");
+    const refused = keyedWallet({ refuse: "The service changed its price." });
+    const book = new MarketCallBook(file);
+    const client = await connect(refused.call, book);
+    const request = (n: number) => ({ name: hire.name, arguments: { ...hire.arguments,
+      operation_id: "6f1c2a8e-7b9d-4c3e-9a1f-" + String(n).padStart(12, "0") } });
+    for (let n = 0; n < count; n++)
+      expect(textOf(await client.callTool(request(n)))).toMatchObject({ ok: false, message: "The service changed its price." });
+    const wallet = keyedWallet();
+    expect(textOf(await (await connect(wallet.call, book)).callTool(hire))).toMatchObject({ ok: true });
+    const restarted = await connect(wallet.call, new MarketCallBook(file));
+    expect(textOf(await restarted.callTool(post))).toMatchObject({ ok: true });
+    const first = request(0);
+    expect((await restarted.callTool({ ...first, arguments: { ...first.arguments, request: "A sonnet." } })).isError).toBe(true);
+    expect(textOf(await restarted.callTool(first))).toMatchObject({ ok: true });
+    expect(wallet.hires().at(-1)?.idempotencyKey).toBe(refused.hires()[0]!.idempotencyKey);
+  });
+
+  it("counts only unanswered hires against the limit, including on a retry of a refused operation", async () => {
+    const wallet = keyedWallet();
+    const call = vi.fn(wallet.call).mockRejectedValueOnce(new WalletClientError("PRICE_CHANGED", "Price changed."));
+    const client = await connect(call);
+    const request = { name: hire.name, arguments: { ...hire.arguments, operation_id: "6f1c2a8e-7b9d-4c3e-9a1f-2b3c4d5e6f70" } };
+    expect(textOf(await client.callTool(request))).toMatchObject({ ok: false, message: "Price changed." });
+    wallet.lose(true);
+    for (let i = 0; i < MAX_OPEN_CALLS; i++) {
+      const lost = await client.callTool({ ...hire, _meta: { "agenccode/toolUseId": "lost-" + i } });
+      expect(textOf(lost).outcome).toBe("unknown");
+    }
+    wallet.lose(false);
+    expect(textOf(await client.callTool(request)).message).toContain("have no answer");
+    expect(wallet.hires()).toHaveLength(MAX_OPEN_CALLS);
+  });
+
+  it.each([hire, post])("does not give a new $name operation the answer to an ordinary call with the same ID", async tool => {
+    const wallet = keyedWallet();
+    const client = await connect(wallet.call);
+    const args = { ...tool.arguments, operation_id: "6f1c2a8e-7b9d-4c3e-9a1f-2b3c4d5e6f70" };
+    expect(textOf(await client.callTool(tool))).toMatchObject({ ok: true, job: { job_id: "job_1" } });
+    const collision = await client.callTool({ ...tool, arguments: args });
+    expect(textOf(collision)).toMatchObject({ ok: false, message: expect.stringMatching(/already used.*market_status/) });
+    expect(wallet.jobCount()).toBe(1);
+    const retry = (id: string) => client.callTool({ ...tool, arguments: args, _meta: { "agenccode/toolUseId": id } });
+    expect(textOf(await retry("another"))).toMatchObject({ ok: true, job: { job_id: "job_2" } });
+    expect((await client.callTool({ ...tool, _meta: { "agenccode/toolUseId": "another" } })).isError).toBe(true);
+    expect(textOf(await retry("again"))).toMatchObject({ ok: true, job: { job_id: "job_2" } });
+    expect(wallet.jobCount()).toBe(2);
+  });
+
+  it.each([
+    { tool: hire, lapsed: true, message: "Nobody approved this in time. Nothing was spent." },
+    { tool: post, lapsed: true, message: "Nobody approved this in time. Nothing was spent." },
+    { tool: hire, lapsed: false, message: "The user declined this hire. Nothing was spent." },
+    { tool: post, lapsed: false, message: "The user declined this request. Nothing was spent." },
+  ])("answers a retry of $tool.name with the known outcome of its card (lapsed $lapsed)", async ({ tool, lapsed, message }) => {
+    const wallet = keyedWallet({ needsApproval: true });
+    const client = await connect(async (method, params) => {
+      const answer = await wallet.call(method, params);
+      // The wallet records a no and a card that ran out of time as declined. Only the second has a reason.
+      if (lapsed && method === "jobs.callOutcome") Object.assign((answer as { job: JobView }).job, { error: message });
+      return answer;
+    });
+    const args = { ...tool.arguments, operation_id: "6f1c2a8e-7b9d-4c3e-9a1f-2b3c4d5e6f70" };
+    const send = (id: string) => client.callTool({ ...tool, arguments: args, _meta: { "agenccode/toolUseId": id } });
+    expect(textOf(await send("first"))).toMatchObject({ ok: true, job: { status: "needs_approval" } });
+    wallet.declineAll();
+    const again = textOf(await send("again"));
+    expect(again).toMatchObject({ ok: false, job: { job_id: "job_1", status: "declined" } });
+    expect(again.message).toBe(message);
+    expect(again.outcome).toBeUndefined();
+    expect(wallet.jobCount()).toBe(1);
+  });
+
+  it.each([hire, post])("keeps an explicit $name operation when the model uses another tool call ID", async tool => {
+    vi.useFakeTimers();
+    const folder = mkdtempSync(join(tmpdir(), "agenc-op-"));
+    closers.push(async () => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, "calls.json");
+    const wallet = keyedWallet();
+    const call = vi.fn(wallet.call).mockRejectedValueOnce(busy());
+    const args = { ...tool.arguments, operation_id: "6f1c2a8e-7b9d-4c3e-9a1f-2b3c4d5e6f70" };
+    const client = await connect(call, new MarketCallBook(file));
+    const send = (id: string) => ({ ...tool, arguments: args, _meta: { "agenccode/toolUseId": id } });
+    const first = client.callTool(send("one"));
+    await vi.advanceTimersByTimeAsync(500);
+    const second = client.callTool(send("two"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    const replies = await Promise.all([first, second]);
+    expect(wallet.jobCount()).toBe(1);
+    expect(textOf(replies[1])).toEqual(textOf(replies[0]));
+    const again = await connect(call, new MarketCallBook(file));
+    expect(textOf(await again.callTool(send("three")))).toMatchObject({ ok: true, job: { job_id: "job_1" } });
+    const different = await again.callTool({ ...send("four"), arguments: { ...args, request: "Something else." } });
+    expect(different.isError).toBe(true);
+    expect(wallet.jobCount()).toBe(1);
+  });
+
+  it("shares the wait across duplicate hires, honors retryAt and keeps the original approval and price", async () => {
+    vi.useFakeTimers();
+    const wallet = keyedWallet({ needsApproval: true });
+    const calls = new MarketCallBook(null);
+    const retryAt = Date.now() + 17_000;
+    const call = vi.fn(async (method: string, params: unknown) => {
+      if (Date.now() < retryAt) throw busy(retryAt);
+      return wallet.call(method, params);
+    });
+    const first = await connect(call, calls), second = await connect(call, calls);
+    const a = first.callTool(hire), b = second.callTool(hire);
+    await vi.advanceTimersByTimeAsync(16_999);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(calls.get(key("hire"))?.state).toBe("sending");
+    await vi.advanceTimersByTimeAsync(1);
+    const [one, two] = await Promise.all([a, b]);
+    expect(textOf(one)).toMatchObject({ ok: true, job: { job_id: "job_1", status: "needs_approval" } });
+    expect(textOf(two)).toEqual(textOf(one));
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["market.hire", "market.hire", "approvals.wait"]);
+    expect(call.mock.calls[1].slice(0, 2)).toEqual(call.mock.calls[0].slice(0, 2));
+    expect(wallet.hires()[0]).toMatchObject({ idempotencyKey: "chat:busy:hire", maxPriceCents: 200 });
+    expect(chatCards.sessionOf("ok_job_1")).toBe("busy");
+    expect(calls.get(key("hire"))).toMatchObject({ state: "sent", sentAt: retryAt });
+  });
+
+  it("retries a post without a hint only on a wallet that keeps one job per key", async () => {
+    vi.useFakeTimers();
+    for (const capable of [false, true]) {
+      const wallet = keyedWallet();
+      const call = vi.fn(wallet.call).mockRejectedValueOnce(busy());
+      const result = (await connect(call, new MarketCallBook(null), capable)).callTool(post);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      const answer = await result;
+      expect(call).toHaveBeenCalledTimes(capable ? 2 : 1);
+      expect(answer._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+      expect(textOf(answer)).toMatchObject(capable ? { ok: true, job: { job_id: "job_1" } } : { ok: false, outcome: "unknown" });
+      if (capable) expect(call.mock.calls[1].slice(0, 2)).toEqual(call.mock.calls[0].slice(0, 2));
+    }
+  });
+
+  it.each([["hire", hire, "hired"], ["request", post, "posted"]] as const)(
+    "settles only a confirmed missing %s as unchanged, including after restart", async (kind, tool, verb) => {
+      vi.useFakeTimers();
+      const folder = mkdtempSync(join(tmpdir(), "agenc-busy-"));
+      closers.push(async () => rmSync(folder, { recursive: true, force: true }));
+      const file = join(folder, "calls.json");
+      const call = vi.fn(async (method: string, _params: unknown) => {
+        if (method === "jobs.callOutcome") throw new WalletClientError("NOT_FOUND", "There is no saved outcome for this call.");
+        throw busy();
+      });
+      const result = (await connect(call, new MarketCallBook(file))).callTool(tool);
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(call.mock.calls.length).toBeGreaterThan(1);
+      expect(call.mock.calls.every(([method]) => method !== "jobs.callOutcome")).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const answer = await result;
+      const id = tool._meta["agenccode/toolUseId"];
+      expect(call.mock.calls.at(-1)?.slice(0, 2)).toEqual(["jobs.callOutcome", { agentId: "agent_1", kind, key: "chat:busy:" + id }]);
+      expect(textOf(answer)).toEqual({ ok: false, message: `The Solana connection is busy. Nothing was ${verb} and nothing was paid. Try again in a minute.` });
+      expect(answer._meta?.["agenc.desktopControl.effect"]).toMatchObject({ disposition: "confirmed_no_effect", toolUseId: id });
+      const restarted = new MarketCallBook(file);
+      expect(restarted.get(key(id))?.state).toBe("final");
+      call.mockClear();
+      expect(textOf(await (await connect(call, restarted)).callTool(tool))).toEqual(textOf(answer));
+      expect(call).not.toHaveBeenCalled();
+    });
+
+  it("looks up the post instead of retrying when the save crosses the deadline", async () => {
+    vi.useFakeTimers();
+    const wallet = keyedWallet();
+    const book = new MarketCallBook(null);
+    const reserve = book.reserve.bind(book);
+    vi.spyOn(book, "reserve").mockImplementationOnce(reserve).mockImplementationOnce((...args) => {
+      const saved = reserve(...args);
+      vi.setSystemTime(Date.now() + 20);
+      return saved;
+    });
+    const call = vi.fn(wallet.call).mockRejectedValueOnce(busy(Date.now() + 54_990));
+    const result = (await connect(call, book)).callTool(post);
+    await vi.advanceTimersByTimeAsync(54_990);
+    const answer = textOf(await result);
+    expect(book.reserve).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["market.post", "jobs.callOutcome"]);
+    expect(answer.message).toContain("Nothing was posted");
+  });
+
+  it("returns the job saved under the post key when every write lost its answer", async () => {
+    vi.useFakeTimers();
+    const wallet = keyedWallet();
+    const calls = new MarketCallBook(null);
+    const call = vi.fn(async (method: string, params: unknown) => {
+      const answer = await wallet.call(method, params);
+      if (method === "market.post") throw busy();
+      return answer;
+    });
+    const client = await connect(call, calls);
+    const result = client.callTool(post);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const answer = await result;
+    expect(textOf(answer)).toMatchObject({ ok: true, job: { job_id: "job_1" } });
+    expect(call.mock.calls.at(-1)?.slice(0, 2)).toEqual(["jobs.callOutcome", { agentId: "agent_1", kind: "request", key: "chat:busy:post" }]);
+    expect(calls.get(key("post"))?.state).toBe("sent");
+    call.mockClear();
+    expect(textOf(await client.callTool(post))).toEqual(textOf(answer));
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["jobs.callOutcome"]);
+    expect(wallet.jobCount()).toBe(1);
+  });
+
+  it("keeps an uncertain lookup unknown and measures the replay grace from the last send", async () => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    const calls = new MarketCallBook(null);
+    const call = vi.fn(async (method: string) => {
+      if (method === "jobs.callOutcome") throw new WalletClientError("NOT_AVAILABLE", "No answer.");
+      throw busy(Date.now() + 40_000);
+    });
+    const client = await connect(call, calls);
+    const result = client.callTool(hire);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const answer = await result;
+    expect(textOf(answer)).toMatchObject({ outcome: "unknown", message: expect.stringContaining("never two") });
+    expect(answer._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+    expect(calls.get(key("hire"))).toMatchObject({ state: "unknown", sentAt: started + 40_000 });
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(textOf(await client.callTool(hire))).toEqual(textOf(answer));
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["market.hire", "market.hire", "jobs.callOutcome"]);
+  });
+
+  it("uses the journal key throughout a busy installed connection's duplicate post", async () => {
+    vi.useFakeTimers();
+    const journal = mkdtempSync(join(tmpdir(), "agenc-post-"));
+    closers.push(async () => rmSync(journal, { recursive: true, force: true }));
+    const wallet = keyedWallet();
+    const writes: unknown[] = [];
+    const call = async (method: string, params: unknown) => {
+      if (method === "market.post" && writes.push(params) === 1) throw busy();
+      return wallet.call(method, params);
+    };
+    const installed = { ...options, installation: { id: "installed", project: "shared", journal } };
+    const host = { ...walletWith(call), oneJobPerKey: () => true, callScope: () => "mainnet" as const };
+    const first = await session(host, installed), second = await session(host, installed);
+    const a = first.callTool(post), b = second.callTool(post);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    const answer = textOf(await a);
+    expect(answer).toMatchObject({ ok: true, operation_id: expect.any(String) });
+    expect(textOf(await b)).toEqual(answer);
+    expect(writes).toEqual([wallet.posts()[0], wallet.posts()[0]]);
+    expect(wallet.posts()[0].idempotencyKey).toBe(answer.operation_id);
+    expect(wallet.jobCount()).toBe(1);
+  });
+
+  it("keeps a confirmed absence for an explicit operation ID readable after restart", async () => {
+    vi.useFakeTimers();
+    const folder = mkdtempSync(join(tmpdir(), "agenc-operation-"));
+    closers.push(async () => rmSync(folder, { recursive: true, force: true }));
+    const file = join(folder, "calls.json");
+    const id = "6f1c2a8e-7b9d-4c3e-9a1f-2b3c4d5e6f70";
+    const call = vi.fn(async (method: string) => {
+      if (method === "jobs.callOutcome") throw new WalletClientError("NOT_FOUND", "Unknown call.");
+      throw busy(Date.now() + 120_000);
+    });
+    const result = (await connect(call, new MarketCallBook(file))).callTool({
+      name: hire.name, arguments: { ...hire.arguments, operation_id: id },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(textOf(await result).message).toContain("Nothing was hired");
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["market.hire", "jobs.callOutcome"]);
+    const restarted = new MarketCallBook(file);
+    expect(restarted.usable("mainnet")).toBe(true);
+    expect(restarted.get(callKey("mainnet", "agent_1", "op:" + id))?.state).toBe("final");
+  });
+
+  it("bounds a silent first chat send and never treats its missing receipt as proof of no payment", async () => {
+    vi.useFakeTimers();
+    const calls = new MarketCallBook(null);
+    const call = vi.fn(async (method: string, _params: unknown, options?: { signal: AbortSignal }) => {
+      if (method === "jobs.callOutcome") throw new WalletClientError("NOT_FOUND", "Unknown call.");
+      return new Promise((_, reject) => options!.signal.addEventListener("abort",
+        () => reject(new WalletClientError("BUSY", "The request was cancelled.")), { once: true }));
+    });
+    const controller = new AbortController();
+    const result = (await connect(call, calls)).callTool(post, undefined, { signal: controller.signal }).catch(() => null);
+    try {
+      await vi.advanceTimersByTimeAsync(54_999);
+      expect(calls.get(key("post"))?.state).toBe("sending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls.get(key("post"))?.state).toBe("unknown");
+      expect(call.mock.calls.map(([method]) => method)).toEqual(["market.post", "jobs.callOutcome"]);
+      expect(textOf((await result)!).outcome).toBe("unknown");
+    } finally { controller.abort(); await result; }
+  });
+
+  it("never promises no effect if the last send was still running when the wait ended", async () => {
+    vi.useFakeTimers();
+    const call = vi.fn(async (method: string, _params: unknown, options?: { signal: AbortSignal }) => {
+      if (method === "jobs.callOutcome") throw new WalletClientError("NOT_FOUND", "Unknown call.");
+      return new Promise((_, reject) => options!.signal.addEventListener("abort",
+        () => reject(new WalletClientError("BUSY", "The request was cancelled.")), { once: true }));
+    }).mockRejectedValueOnce(busy());
+    const result = (await connect(call)).callTool(hire);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const answer = await result;
+    expect(textOf(answer).outcome).toBe("unknown");
+    expect(answer._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["market.hire", "market.hire", "jobs.callOutcome"]);
+  });
+
+  it("does not resend a recovered hire when its approval wait loses the connection", async () => {
+    vi.useFakeTimers();
+    const wallet = keyedWallet({ needsApproval: true });
+    const call = vi.fn(async (method: string, params: unknown) => {
+      if (method === "approvals.wait") throw busy();
+      return wallet.call(method, params);
+    }).mockRejectedValueOnce(busy());
+    const result = (await connect(call)).callTool(hire);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const answer = await result;
+    expect(textOf(answer).outcome).toBe("unknown");
+    expect(answer._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["market.hire", "market.hire", "approvals.wait"]);
+  });
+
+  it.each(["abort", "revoke", "wallet"])("stops a long wait on %s and never sends or looks up again", async stop => {
+    vi.useFakeTimers();
+    const calls = new MarketCallBook(null);
+    const call = vi.fn(async () => { throw busy(Date.now() + 50_000); });
+    const host = walletWith(call);
+    let valid = true;
+    const client = await session({ ...host, calls, oneJobPerKey: () => true,
+      agentConnection: async () => ({ ...await host.agentConnection(), canRetrySpend: () => stop !== "wallet" || valid }),
+    }, { ...options, bindingValid: () => stop !== "revoke" || valid });
+    const controller = new AbortController();
+    const result = client.callTool(hire, undefined, { signal: controller.signal }).catch(() => null);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.get(key("hire"))?.state).toBe("sending");
+    valid = false;
+    if (stop === "abort") controller.abort();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(calls.get(key("hire"))?.state).toBe("unknown");
+    const answer = await result;
+    if (stop !== "abort") {
+      expect(textOf(answer).outcome).toBe("unknown");
+      expect(answer?._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("where to approve and posting after a decline", () => {
+  it("points to Market even without a Desktop chat in descriptions, instructions and results", async () => {
     for (const guidanceInDescriptions of [false, true]) {
       const client = await session(walletWith(async () => ({})), { guidanceInDescriptions });
-      for (const tool of (await client.listTools()).tools) expect(tool.description).not.toMatch(/Market panel/);
+      for (const tool of (await client.listTools()).tools) expect(tool.description).not.toMatch(/Market panel|cards? (?:is )?in this chat|will show here/);
     }
-    expect(MARKET_TOOL_INSTRUCTIONS).not.toMatch(/Market panel/);
+    expect(MARKET_TOOL_INSTRUCTIONS).not.toMatch(/Market panel|cards? (?:is )?in this chat|will show here/);
     // What Desktop adds for Claude Code, Codex, OpenCode, Pi and the other CLIs, after these instructions.
     const boot = readFileSync(new URL("../outsideAgents/outsideAgentsBoot.ts", import.meta.url), "utf8");
-    expect(boot).not.toMatch(/Market panel/);
-    expect(boot).toContain("approves any above your limit on its card in this chat (also in Market).");
-    expect(MARKET_TOOL_INSTRUCTIONS).toContain("A hire above the user's limit waits for their approval on its card in this chat (also in Market).");
+    expect(boot).not.toMatch(/Market panel|cards? (?:is )?in this chat|will show here/);
+    expect(boot).toContain("approves any above your limit under Waiting for you in Market.");
+    expect(MARKET_TOOL_INSTRUCTIONS).toContain("A hire above the user's limit waits for their approval under Waiting for you in Market.");
     const post = (await (await session(walletWith(async () => ({})))).listTools()).tools.find(tool => tool.name === "market_post")!;
-    expect(post.description).toContain("A reward above the user's limit waits for their approval on its card in this chat (also in Market).");
+    expect(post.description).toContain("A reward above the user's limit waits for their approval under Waiting for you in Market.");
     const wallet = keyedWallet({ needsApproval: true });
     const client = await session({ ...walletWith(wallet.call), calls: new MarketCallBook(null), callScope: () => "sandbox" });
     const waiting = textOf(await client.callTool({ name: "market_post", arguments: { request: "One short slogan for a bakery.", reward_usd: 0.1 } }));
-    expect(waiting.message).toBe("Asked the user to approve $0.20 for this request, on its card in this chat (also in Market). The card shows what happens when they answer; nothing is spent before their yes. If they ask later, market_status with this job_id says what became of it.");
+    expect(waiting.message).toBe("Asked the user to approve $0.20 for this request. They can review the card under Waiting for you in Market. Nothing is spent before their yes. If they ask later, market_status with this job_id says what became of it.");
   });
 
   it("posts a second request with other words after the first was declined, with no operation_id and no refusal", async () => {
@@ -999,8 +1590,35 @@ describe("choosing work from chat", () => {
   it("explains the old service before calling any work RPC", async () => {
     const call = vi.fn(async () => ({}));
     const client = await session({ ...walletWith(call), supportsChosenWork: () => false });
-    expect(textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } })).message).toMatch(/updated wallet/);
+    expect(textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } })).message).toMatch(/needs a Market update/);
     expect(call).not.toHaveBeenCalled();
+  });
+
+  it("keeps a USDC deposit shortfall separate from SOL rent even on an empty page", async () => {
+    const client = await session(walletWith(async () => ({
+      jobs: [], held: null, next: null, shortOfUsdc: { jobs: 2, add: "0.000001 USDC" },
+      shortOfMoney: { jobs: 1, needs: usd(10), add: "$0.10" },
+    })));
+    const list = textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } }));
+    expect(list.short_of_usdc).toEqual({ jobs_left_out: 2, give_at_least: "0.000001 USDC" });
+    expect(list.short_of_money).toEqual({ jobs_left_out: 1, give_at_least: "$0.10" });
+    expect(list.message).toMatch(/\$0.10.*0\.000001 USDC/);
+    expect(list.message).not.toContain("No open job");
+  });
+
+  it("shows a USDC job and asks to put down the worker's USDC deposit", async () => {
+    const job = { task: SERVICE.listing, title: "Write a line", reward: usdc("25000000"), payout: usdc("24500000"),
+      deposit: usdc("2500000"), deadline: 1800000000, reviewSeconds: 3600, releaseBy: null, futureRent: usd(2), feeReserve: usd(1), networkFee: usd(1) };
+    const client = await session(walletWith(async method => method === "work.list" ? { jobs: [job], held: null, next: null }
+      : { id: "work_claude", job, action: "claim", flows: [], balances: [], charge: usd(1), dailyRemaining: usd(0), expiresAt: 1800000000000 }),
+      { sessionId: "bridge-launch", chatSession: "oa-claude" });
+    const list = textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } }));
+    expect(list.jobs).toMatchObject([{ reward: "25.00 USDC", deposit_at_risk: "2.50 USDC" }]);
+    const claim = textOf(await client.callTool({ name: "market_work", arguments: { action: "claim", task: job.task } }));
+    expect(claim.message).toContain("2.50 USDC");
+    expect(claim.message).toContain("Tell the person they can review the card under Waiting for you in Market.");
+    expect(chatCards.sessionOf("work_claude")).toBe("oa-claude");
+    expect(chatCards.sessionOfJob(job.task, "agent_1", "work_claude")).toBe("oa-claude");
   });
 
   it("uses the bound worker and asks Market to approve every action", async () => {
@@ -1015,15 +1633,22 @@ describe("choosing work from chat", () => {
     expect(list.jobs).toMatchObject([{ reward: "$0.50", deposit_at_risk: "$0.05" }]);
     for (const action of ["claim", "submit", "release"]) {
       const answer = await client.callTool({ name: "market_work", arguments: { action, task: SERVICE.listing } });
-      // A give-back card is drawn in the chat that asked, as a claim's is (QA 0.1.21); its answer names Waiting for you too.
-      expect(textOf(answer).message).toMatch(action === "release" ? /Its card is in this chat and under Waiting for you in Market: the person answers it in either place/ : /Its card is in this chat/);
-      expect(textOf(answer).message).toMatch(/market_work with action list says/);
+      expect(textOf(answer).message).toContain("Tell the person they can review the card under Waiting for you in Market. Nothing happens before their approval.");
+      expect(textOf(answer).message).not.toContain("in this chat");
+      expect(textOf(answer).message).toContain("If they ask later, market_work with action list says what happened.");
       expect(calls.at(-1)).toEqual(["work.quote", { agentId: "agent_1", task: SERVICE.listing, action }]);
     }
     expect(calls.map(([name]) => name)).toEqual(["work.list", "work.quote", "work.quote", "work.quote"]);
     expect((await client.callTool({ name: "market_work", arguments: { action: "submit" } })).isError).toBe(true);
     expect((await client.callTool({ name: "market_work", arguments: { action: "approve" } })).isError).toBe(true);
     expect(calls).toHaveLength(4);
+  });
+
+  it("allows one check when Market did not confirm whether it made the card", async () => {
+    const client = await session(walletWith(async () => { throw new WalletClientError("NETWORK", "Connection lost."); }));
+    const answer = await client.callTool({ name: "market_work", arguments: { action: "claim", task: SERVICE.listing } });
+    expect(textOf(answer)).toMatchObject({ ok: false, outcome: "unknown",
+      message: "Market did not say whether the card was made. Call market_work with action list once to check. If the card needs approval, tell the person it is under Waiting for you in Market." });
   });
 
   // 0.1.22 F2: asked to take a job it gave back, the agent got "This job is no longer available for that action."
@@ -1051,7 +1676,7 @@ describe("choosing work from chat", () => {
       : { id: "work_rt4", job, action: (params as { action: string }).action, flows: [], balances: [], charge: usd(1), dailyRemaining: usd(10), expiresAt: Date.now() + 300_000 }));
     expect(textOf(await client.callTool({ name: "market_work", arguments: { action: "claim", task: SERVICE.listing } }))).toMatchObject({ outcome: "waiting" });
     expect(textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } })).your_cards)
-      .toContainEqual(expect.objectContaining({ card: "Take job: Sea line", outcome: "waiting" }));
+      .toContainEqual(expect.objectContaining({ card: "Take job: Sea line", outcome: "waiting", message: "The person has not answered its card yet. It is under Waiting for you in Market." }));
     noteWorkAnswer({ id: "work_rt4", approve: false }, { ok: true });
     expect(textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } })).your_cards)
       .toContainEqual({ card: "Take job: Sea line", outcome: "declined", message: "The person said no. Nothing was done." });
@@ -1164,6 +1789,76 @@ describe("market_work answers: ask before taking, and the room does the job", ()
     deadline: 1800000000, reviewSeconds: 3600, releaseBy: null, futureRent: usd(2), feeReserve: usd(1) };
   const quoted = (params: unknown) => ({ id: `work_rt16_${(params as { action: string }).action}`, job, action: (params as { action: string }).action, flows: [], balances: [], charge: usd(1), dailyRemaining: usd(10), expiresAt: Date.now() + 300_000 });
 
+  it("keeps a different held job out of an address lookup until it is opened separately", async () => {
+    const task = "B".repeat(43);
+    const held = { ...job, canSubmit: true, canRelease: true, preview: "Private draft", expiresAt: 1800000000 };
+    const message = "Finish or release the worker's current job before choosing another.";
+    const client = await session(walletWith(async (method, args) => {
+      expect(method).toBe("work.list");
+      const requested = (args as { task: string }).task;
+      return { jobs: [], next: null, held, eligibility: { task: requested, code: "held", message, retryable: true } };
+    }));
+    const list = async (task: string) => textOf(await client.callTool({ name: "market_work", arguments: { action: "list", task } }));
+    const answer = await list(task);
+    expect(answer).toMatchObject({ eligibility: { task, message }, held: null, message: expect.stringContaining(message),
+      open_held_job: { title: held.title, work_args: { action: "list", task: held.task } } });
+    expect(JSON.stringify(answer)).not.toMatch(/Private draft|can_submit|can_release|held_job":"/);
+    expect((await list(held.task)).held).toMatchObject({ task: held.task, can_submit: true, can_release: true,
+      room_result_preview: null, claim_expires_at: new Date(held.expiresAt * 1000).toISOString() });
+  });
+
+  it.each([false, true])("gives the room failure and Check again before empty-list advice (address %s)", async exact => {
+    const roomFailure = "The selected room cannot take this job.";
+    const task = exact ? job.task : undefined;
+    const client = await session({ ...walletWith(async () => ({ jobs: [], next: null, held: null, roomFailure,
+      ...(task && { eligibility: { task, code: "room", message: roomFailure, retryable: true } }) })),
+      takeRefusal: () => exact ? "Sign in again." : null });
+    const answer = textOf(await client.callTool({ name: "market_work", arguments: { action: "list", task } }));
+    expect(answer.message).toContain(exact ? "Sign in again." : roomFailure);
+    expect(answer.message).toContain("Check again");
+    expect(answer.message).not.toMatch(/No open job|set up to take work/);
+    if (exact) expect(answer.eligibility).toMatchObject({ task, message: "Sign in again." });
+  });
+
+  it("does not suggest releasing a held contest entry early", async () => {
+    const task = "B".repeat(43);
+    const held = { ...job, contest: true, canRelease: false };
+    const client = await session(walletWith(async () => ({ jobs: [], held, next: null,
+      eligibility: { task, code: "held", message: "Finish or release the worker's current job before choosing another." } })));
+    const answer = textOf(await client.callTool({ name: "market_work", arguments: { action: "list", task } }));
+    expect(answer.message).toMatch(/cannot be released early/);
+    expect(JSON.stringify(answer)).not.toContain("Finish or release");
+  });
+
+  it.each([true, false])("describes cleanup of an expired claim instead of promising a Submit card (contest %s)", async contest => {
+    const held = { ...job, cleanup: true, canRelease: true, canSubmit: false, contest, direct: !contest };
+    const client = await session(walletWith(async () => ({ jobs: [], held, next: null })));
+    const answer = textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } }));
+    expect(answer.held_job).toMatch(/expired.*cleanup/i);
+    expect(answer.held_job).not.toContain("Submit");
+    expect(answer.held).not.toHaveProperty("settlement");
+  });
+
+  it("points to the owner when a claim needs a decision or cleanup is unavailable", async () => {
+    const held = { ...job, ownerDecision: true, canSubmit: false, canRelease: false, cleanup: false };
+    const client = await session(walletWith(async () => ({ jobs: [], held, next: null })));
+    const note = async () => textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } })).held_job;
+    expect(await note()).toMatch(/decision.*Market/);
+    held.cleanup = true;
+    expect(await note()).toMatch(/expired.*cleanup is unavailable/i);
+  });
+
+  it("names the approved cleanup card without saying a job was given back", async () => {
+    const { noteWorkAnswer } = await import("./workAnswers.js");
+    const cleanup = { ...quoted({ action: "release" }), id: "cleanup_job", job: { ...job, cleanup: true } };
+    const client = await session(walletWith(async method => method === "work.quote" ? cleanup : { jobs: [], held: null, next: null }));
+    await client.callTool({ name: "market_work", arguments: { action: "release", task: job.task } });
+    noteWorkAnswer({ id: cleanup.id, approve: true }, { ok: true });
+    const cards = textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } })).your_cards;
+    expect(cards).toContainEqual(expect.objectContaining({ card: "Close overdue job: Sea line", outcome: "approved",
+      message: expect.not.stringContaining("given back") }));
+  });
+
   it("a list with jobs says to ask the person before any Take card; a held job is left to the room", async () => {
     const page = { jobs: [job], held: null as unknown, next: null };
     const client = await session(walletWith(async (method, params) => method === "work.list" ? page : method === "jobs.list" ? { jobs: [] } : quoted(params)));
@@ -1173,15 +1868,94 @@ describe("market_work answers: ask before taking, and the room does the job", ()
     page.jobs = []; page.held = job;
     const held = textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } }));
     expect(held.before_taking).toBeUndefined();
-    expect(held.held_job).toMatch(/done by the job room, not by you.*never write files, run commands or send your own result/);
+    expect(held.held_job).toMatch(/The job room does the work.*Never write files, run commands or send your own result/);
+  });
+
+  it("hands in what the agent wrote here only as the text of a submit, kept in the wallet before its card", async () => {
+    const asked: [string, unknown][] = [];
+    const wallet = { ...walletWith(async (method, params) => { asked.push([method, params]); return method === "jobs.list" ? { jobs: [] } : method === "work.write" ? { hash: "a".repeat(64) } : { ...quoted(params), job: { ...job, resultHash: "a".repeat(64) } }; }) };
+    const ask = async (host: MarketToolHost, args: Record<string, unknown>) =>
+      textOf(await (await session(host)).callTool({ name: "market_work", arguments: { task: SERVICE.listing, ...args } }));
+    const delivery = "The pull request: https://example.com/pull/27";
+    // An older wallet cannot keep it, and a delivery belongs to a submit: nothing reaches the wallet.
+    expect((await ask(wallet, { action: "submit", text: delivery })).message).toMatch(/needs a Market update/);
+    const able = { ...wallet, supportsOwnDelivery: () => true };
+    expect((await ask(able, { action: "claim", text: delivery })).message).toMatch(/submit only/);
+    expect(asked).toEqual([]);
+    expect(await ask(able, { action: "submit", text: delivery })).toMatchObject({ ok: true, outcome: "waiting" });
+    expect(asked.filter(([method]) => method.startsWith("work."))).toEqual([
+      ["work.write", { agentId: "agent_1", task: SERVICE.listing, text: delivery }],
+      ["work.quote", { agentId: "agent_1", task: SERVICE.listing, action: "submit", expectedResultHash: "a".repeat(64) }],
+    ]);
+    // Without a text the card is for the room's result, as before.
+    asked.length = 0;
+    await ask(able, { action: "submit" });
+    expect(asked.map(([method]) => method)).not.toContain("work.write");
+  });
+
+  it.each(["NOT_ALLOWED", "NETWORK"] as const)("reports a saved delivery even when the quote fails with %s", async code => {
+    const client = await session({ ...walletWith(async method => {
+      if (method === "work.write") return { hash: "a".repeat(64) };
+      throw new WalletClientError(code, "Quote refused.");
+    }), supportsOwnDelivery: () => true });
+    const answer = await client.callTool({ name: "market_work", arguments: { action: "submit", task: SERVICE.listing, text: "Revised" },
+      _meta: { "agenccode/toolUseId": "edit" } });
+    expect(textOf(answer)).toMatchObject({ ok: false, message: expect.stringMatching(code === "NETWORK"
+      ? /Saved.*whether.*card.*Jobs/ : /Saved.*No submission card.*Jobs/) });
+    expect(answer._meta?.["agenc.desktopControl.effect"]).toBeUndefined();
+  });
+
+  it("applies the same byte limit as the editor before writing and keeps all spaces", async () => {
+    const saved: string[] = [];
+    const client = await session({ ...walletWith(async (method, params) => {
+      if (method === "work.write") {
+        saved.push((params as { text: string }).text);
+        return { hash: "a".repeat(64) };
+      }
+      if (method === "jobs.list") return { jobs: [] };
+      return { ...quoted(params), job: { ...job, resultHash: "a".repeat(64) } };
+    }), supportsOwnDelivery: () => true });
+    const ask = (text: string) => client.callTool({ name: "market_work", arguments: { action: "submit", task: SERVICE.listing, text } });
+    const exact = " " + "é".repeat(49_999) + " ";
+    expect(textOf(await ask(exact))).toMatchObject({ ok: true });
+    expect(textOf(await ask(exact + " "))).toMatchObject({ ok: false, message: expect.stringMatching(/100,000 bytes/) });
+    expect(await ask("a".repeat(100_001))).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("100,000 bytes") }] });
+    expect(textOf(await ask("   "))).toMatchObject({ ok: false });
+    expect(saved).toEqual([exact]);
+  });
+
+  it("tells the agent the one exception: the person asked for the job to be done here", async () => {
+    const client = await session(walletWith(async () => ({ jobs: [], held: job, next: null })));
+    const held = textOf(await client.callTool({ name: "market_work", arguments: { action: "list" } }));
+    expect(held.held_job).toMatch(/exception is a user who asks you to do that job here/);
+    expect(held.held_job).toMatch(/action submit and the whole delivery in text/);
   });
 
   it("the Take card's answer says a yes leaves the job to the room; the other cards do not", async () => {
     const client = await session(walletWith(async (method, params) => method === "jobs.list" ? { jobs: [] } : quoted(params)));
     const take = textOf(await client.callTool({ name: "market_work", arguments: { action: "claim", task: SERVICE.listing } }));
-    expect(take.message).toMatch(/If they say yes: A taken job is done by the job room, not by you/);
+    expect(take.message).toMatch(/The room starts after the claim is confirmed. The job room does the work/);
     expect(take.message).toMatch(/Submit card/);
     const submit = textOf(await client.callTool({ name: "market_work", arguments: { action: "submit", task: SERVICE.listing } }));
-    expect(submit.message).not.toMatch(/done by the job room/);
+    expect(submit.message).not.toMatch(/The job room does the work/);
+    expect(submit.message).toContain("Tell the person they can review the card under Waiting for you in Market.");
+    expect(submit.message).not.toContain("in this chat");
   });
+});
+
+it("refuses unnamed file orders before connecting and explains short reviews in both tools", async () => {
+  const agentConnection = vi.fn(async () => { throw new Error("No wallet calls expected"); });
+  const client = await session({ agentConnection });
+  const { tools } = await client.listTools();
+  for (const name of ["market_hire", "market_post"]) {
+    const order = name === "market_hire" ? { service: SERVICE.listing } : { reward_usd: 1 };
+    for (const files of [{}, { required_files: [] }]) {
+      const result = await client.callTool({ name, arguments: { request: "A file", ...order, ...files, text_only_allowed: false } });
+      expect(agentConnection).not.toHaveBeenCalled();
+      expect(textOf(result)).toMatchObject({ ok: false, message: expect.stringMatching(/required_files.*leave.*text_only_allowed out/i) });
+    }
+    const fields = tools.find(t => t.name === name)!.inputSchema.properties as Record<string, { description: string }>;
+    expect(fields.review_window_secs!.description).toMatch(/3 hours.*immediately/);
+    expect(fields.required_files!.description).toMatch(/owner.*pay.*text/i);
+  }
 });

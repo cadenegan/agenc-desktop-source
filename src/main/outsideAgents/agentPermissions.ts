@@ -1,5 +1,5 @@
 /**
- * The chat's permission choice for the two agents that take it outside their ACP or RPC protocol.
+ * The chat's permission choice for agents that take it outside their ACP or RPC protocol.
  *
  *   OpenCode: its own permission settings (opencode.ai/docs/permissions: edit, bash, webfetch, each "ask", "allow" or
  *   "deny"), handed to this process only through its environment, in the two places its versions read: OpenCode 1.19.6
@@ -18,11 +18,31 @@
  *   reads it as false. Full access runs Pi without the extension, as before.
  *
  * Market tools (MCP tools, named `mcp__<server>__<tool>` in Pi; OpenCode's MCP tools have no permission key here) are
- * never gated, so they work the same way in every mode.
+ * never gated, so they work the same way in every mode: Market's own card is their question. In Pi that is the server
+ * Connect names in its mcp.json and Market's tools on it; a tool of any other server asks.
  */
 
 import type { PermissionMode } from "../../shared/types.js";
+import { BRIDGE_SERVER_NAME } from "../../shared/outsideAgents.js";
+import { MARKET_TOOL_NAMES } from "../market/marketTools.js";
 import { parseJsonc } from "./connect/configFileEdit.js";
+
+/**
+ * dsh acp has no permission flag or session mode. Its launcher's --patch applies after the user's profile.
+ * The permission entry replaces the whole config, so keep the shipped table (dsh-base/cordis.patch.yml,
+ * 0.2.2-rc.5, 0.3.0-rc.1 and 0.3.0-rc.2) and pin defaultPreset for this run. permissionMode and approvalPolicy flags
+ * belong to the headless app only. Ask has no exact match: read-only blocks writes until an approved
+ * escalation. Plan has no ACP equivalent, so leave it off the menu and fall back to the same safer preset.
+ */
+export function dshPermissionPatch(mode: PermissionMode = "default"): string {
+  const defaultPreset = mode === "bypassPermissions" ? "danger-full-access"
+    : mode === "acceptEdits" ? "workspace-write" : "read-only";
+  return JSON.stringify([{ id: "permission", config: { defaultPreset, presets: {
+    "read-only": { sandbox: "read-only", approval: "ask" },
+    "workspace-write": { sandbox: "workspace-write", approval: "ask" },
+    "danger-full-access": { sandbox: "danger-full-access", approval: "never" },
+  } } }]);
+}
 
 /** OpenCode's permission settings for each of Desktop's choices. */
 export function opencodePermission(mode: PermissionMode): Record<string, "ask" | "allow" | "deny"> {
@@ -68,13 +88,14 @@ export const PI_PERMISSION_TITLE = "agenc-desktop:permission";
 export const PI_PERMISSION_FILE = "agenc-permissions.ts";
 
 /**
- * Pi's tools that only read, which never ask. Every other tool asks, built-in or an extension's, except MCP tools
- * (`mcp__*`, the Market bridge among them). A call codemode makes passes through the same hook, so a command run from
- * a script asks too.
+ * Pi's tools that only read, which never ask. Every other tool asks, built-in, an extension's or an MCP server's,
+ * except the Market tools. A call codemode makes passes through the same hook, so a command run from a script asks too.
  */
 const PI_READ_TOOLS = ["read", "grep", "find", "ls", "codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 /** What Edits lets through without asking. */
 const PI_EDIT_TOOLS = ["edit", "write"];
+/** The Market tools as Pi names them. */
+const PI_MARKET_TOOLS = MARKET_TOOL_NAMES.map(tool => `mcp__${BRIDGE_SERVER_NAME}__${tool}`);
 
 /**
  * The extension's source for a choice, or null for Full access (Pi runs as it always has). The choice is fixed in the
@@ -82,13 +103,13 @@ const PI_EDIT_TOOLS = ["edit", "write"];
  */
 export function piPermissionExtension(mode: PermissionMode): string | null {
   if (mode === "bypassPermissions") return null;
-  const free = mode === "acceptEdits" ? [...PI_READ_TOOLS, ...PI_EDIT_TOOLS] : PI_READ_TOOLS;
+  const free = [...PI_READ_TOOLS, ...(mode === "acceptEdits" ? PI_EDIT_TOOLS : []), ...PI_MARKET_TOOLS];
   return `// AgenC Desktop: asks the person before Pi runs a step (written for this run only).
 const FREE = new Set(${JSON.stringify(free)});
 export default function (pi) {
   pi.on("tool_call", async (event, ctx) => {
     const name = String(event.toolName);
-    if (FREE.has(name) || name.startsWith("mcp__")) return undefined;
+    if (FREE.has(name)) return undefined;
     let ok = false;
     try {
       ok = ctx.hasUI === true && await ctx.ui.confirm(${JSON.stringify(PI_PERMISSION_TITLE)},

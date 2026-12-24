@@ -11,11 +11,18 @@ import { DISCOVERY_CAPABILITY, type ServiceState } from "./discovery.js";
 import type { DeliveryFile } from "./delivery-files.js";
 export type Lamports = string;
 
+/** An exact token price. Keep this with Money so browser formatters need no socket types. */
+export type TokenInput = { mint: string; decimals: number; units: string };
+
 /**
  * An amount with its dollar estimate. `usdCents` is null when no trustworthy
  * SOL price is available; show the SOL figure then.
  */
 export interface Money {
+  /** Missing fields are native SOL in older journals. The lamports field mirrors units for legacy IPC. */
+  mint?: string | null;
+  decimals?: number;
+  units?: string;
   /** Exact dollars at the saved quote rate when the amount includes a fraction of a cent. */
   quotedUsd?: string;
   lamports: Lamports;
@@ -97,6 +104,8 @@ export interface OfferView {
   summary: string;
   /** What a buyer pays. The marketplace keeps its fee out of this. */
   price: Money;
+  /** What the agent puts down for one order, back with the delivery. For a service in USDC, from its last quote. */
+  deposit?: Money;
   status: OfferStatus;
   /** One plain sentence describing `status`. */
   statusText: string;
@@ -104,12 +113,20 @@ export interface OfferView {
   listed: boolean;
   /** False once the person took the service off offer. */
   wanted: boolean;
+  /** The person took it off the marketplace for good. */
+  retired?: true;
+  /** The person keeps it on offer while the computer sleeps (`earn.keepOnOffer`). Its orders wait until somebody looks. */
+  whileAsleep?: true;
 }
 
 export interface EarnView {
+  /** A local shutdown check must settle this switch before assuming the worker is idle. */
+  switchPending?: boolean;
   /** Present only when the host offers an isolated room for chosen jobs. */
   chooseOpenJobs?: boolean;
   heldChosenJob?: boolean;
+  /** Chosen work can still be approved one quote at a time. */
+  workDailyEmpty?: boolean;
   /** The person switched earning on for this agent. */
   enabled: boolean;
   state: EarnState;
@@ -197,6 +214,13 @@ export interface AgentView {
   address: string;
   /** What the agent can still spend. */
   balance: Money;
+  usdcBalance?: Money | null;
+  usdcFrozen?: boolean;
+  usdcHeld?: Money;
+  usdcSpent?: Money;
+  usdcEarned?: Money;
+  /** Only behind the owner's lock: USDC that belongs to this wallet and that its account did not take, by the marketplace's own receipts. `wallet.creditQuote` brings it in. */
+  usdcOwed?: { task: string; credit: Money; title: string }[];
   /**
    * False when the agent's balance has never been read: the network could
    * not be reached and no earlier figure is kept, so `balance` says 0
@@ -216,7 +240,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "worker-waiver-v1", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview"] as const);
 
 export interface WalletOverview {
   /**
@@ -224,13 +248,21 @@ export interface WalletOverview {
    * - "earn-finishing": `earn.set({ enabled: false })` replies as soon as
    *   the agent takes no new job. While its job is still in progress,
    *   `earn.state` is "finishing", never "off".
+   * - "local-overview" supports localOnly on overview and on the reply to earn.set(false).
    * - "contests": contest posting, entry review and quoted prize release.
    * - "job-spend-quotes": durable call outcomes, paged approvals and all-in daily limits.
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
+   * - "own-delivery": `work.write` takes a delivery the owner wrote for a chosen job, in place of its room's result.
+   * - "own-delivery-v2": exact text bytes, work.quote expectedResultHash and owner recovery of the previous text.
+   * - "scoped-work": separate proposals, Jobs-only drafts, room provenance and claim-bound cards.
+   * - "file-review": a file need not have a name. The owner can inspect a public text in its place.
+   * - "delivery-display": owner payouts check the displayed text, list, claim and round.
+   * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
    * Clients may ignore this field and any capability they do not recognize.
    */
   capabilities: string[];
+  usdcEnabled?: boolean;
   network: WalletNetwork;
   /**
    * The main balance. Money is added here and handed out to agents. `spent`
@@ -240,6 +272,11 @@ export interface WalletOverview {
   main: {
     address: string;
     balance: Money;
+  usdcBalance?: Money | null;
+  usdcFrozen?: boolean;
+  usdcHeld?: Money;
+  usdcSpent?: Money;
+  usdcEarned?: Money;
     /** False when the main balance has never been read; see `AgentView.balanceKnown`. */
     balanceKnown: boolean;
     spent: Money;
@@ -250,8 +287,12 @@ export interface WalletOverview {
   /** Dollars per SOL used for every estimate in this snapshot, or null. */
   solUsd: number | null;
   pendingApprovals: number;
-  /** True when the chain could not be reached and figures may be stale. */
+  /** True when balances could not be checked and figures may be stale. */
   offline: boolean;
+  /** The balance read was refused or held back. The offline safeguards still apply. */
+  rpcBusy?: boolean;
+  /** The included connection has fewer units left than a send costs. */
+  sendPause?: { resetAt: number; message: string };
   /**
    * Whose jobs an agent of this wallet may take. "off": this host cannot run
    * jobs. "own-jobs": only jobs this wallet's own agents ask for, because the
@@ -265,6 +306,12 @@ export interface WalletOverview {
    * new agent), which that backup does not hold.
    */
   backup: { at: number | null; upToDate: boolean };
+  /**
+   * Behind the owner's lock only, and only when the records may be older than what the wallet did: after a restore, or
+   * when the folder came back as it was some time ago. The wallet then looks for its orders on the marketplace. While
+   * `state` is "looking" nobody may say that there are no other orders. `found`: how many were missing.
+   */
+  restoredOrders?: { state: "looking" | "done"; found: number };
   /**
    * What posting a request from the main balance costs on top of its reward
    * (`wallet.post`): `kept` is not returned (the marker that stays where the
@@ -333,8 +380,9 @@ export interface ServiceView {
    * show it with `paid`, never alone.
    */
   jobsDone: number;
-  /** What buyers paid for those jobs. */
+  /** What buyers paid for those jobs, by currency. */
   paid: Money;
+  paidUsdc?: Money;
   /** How many different buyers paid for one. */
   buyers: number;
   /**
@@ -362,8 +410,9 @@ export interface ProviderView {
   since: number | null;
   /** Finished jobs buyers paid it for, across all its services. */
   jobsDone: number;
-  /** What buyers paid for them. */
+  /** What buyers paid for them, by currency. */
   paid: Money;
+  paidUsdc?: Money;
   /** How many different buyers paid it. */
   buyers: number;
   /**
@@ -414,6 +463,8 @@ export type JobStatus =
   | "failed";
 
 export interface JobResult {
+  /** The saved preview preserves the original text and splits files before checking for a drawing. */
+  literalPreview?: true;
   /** The delivered text, when it could be fetched and is text. */
   text: string | null;
   /** True when text is a preview. Read jobs.delivery for the complete text. */
@@ -499,8 +550,32 @@ export interface JobView {
    * quoted again (0.1.23). Absent otherwise.
    */
   resultReady?: true;
+  /**
+   * For an agent whose bot works by hand (`EarnExecutor.byHand`), as is `round`.
+   * A working job in hand: the signature its claim was sent with, once it was sent. Final only when the network says so.
+   * Absent after a change request, whose claim was final long before.
+   */
+  claimSignature?: string;
+  /**
+   * A working job in hand: 0 for the first delivery, then the number of deliveries the buyer sent back for changes.
+   * A buying job: how often changes were asked for, once they were. Its next delivery is a new version.
+   */
+  round?: number;
   /** Buyer notice about a required delivery file. */
   requiredFileNotice?: string;
+  /**
+   * An order that was missing in the records and was found on the marketplace. `textKnown` false: its public text could not be
+   * read yet, so `title` names its address and `request` is empty. It is read again by itself.
+   */
+  foundAfterRestore?: { textKnown: boolean };
+  /** An open order that somebody took and gave back: how often. The price is still held. */
+  givenBack?: number;
+  /** The marketplace was read after the time of this order was over, and nobody came before: the price comes back, or goes out, by itself. */
+  timeOver?: true;
+  /** No revision remains and the required file is still missing. */
+  finalMissingFile?: true;
+  /** Public files missing at the final review or automatic turn-down. */
+  missingFiles?: string[];
   createdAt: number;
   updatedAt: number;
   task: string | null;
@@ -520,8 +595,10 @@ export interface JobView {
   deliveryRead?: {
     state: "readable" | "unreadable" | "unknown";
     checkedAt: number;
-    /** Whether the wallet turns an unreadable delivery down by itself near its review time (the setting). */
+    /** Whether the wallet can turn this delivery down by itself near its review time. */
     autoTurnDown: boolean;
+    /** The turn-down would exceed the paying agent's daily limit. */
+    waitingForOwner?: true;
     /**
      * The setting is on but the review time is too short for the turn-down to open first: if the delivery still
      * cannot be read, the wallet asks for changes before the time ends. `autoTurnDown` is false then.
@@ -532,6 +609,8 @@ export interface JobView {
   };
   /** When a delivered job pays out by itself if nobody reviews it. */
   autoApproveAt: number | null;
+  /** When the wallet will first try to ask for a missing file unless the buyer decides (ms). */
+  fileChangeAt?: number;
   /** When a job nobody has started is refunded by itself. */
   autoRefundAt: number | null;
   /**
@@ -553,7 +632,7 @@ export interface JobView {
     /** Whether the provider disputed it. */
     disputed: boolean;
     /**
-     * What a dispute posts as its bond (10% of the price, at least 0.01 SOL).
+     * The minimum bond for a SOL job is 0.01 SOL. Token jobs use the bond in the task ledger.
      * It comes back unless the reviewers rule for the buyer.
      */
     bond: Money | null;
@@ -575,6 +654,15 @@ export interface JobView {
   canApprove: boolean;
   canAskChanges: boolean;
   canRefund: boolean;
+  /** Full unclaimed refund and maximum costs in their original currencies. */
+  refundQuote?: string;
+  /**
+   * The figures of `refundQuote`: what comes back and to whom, what was put down for the job in the quote and comes back
+   * as far as it was used, and what does not come back, at most: the network fees, and once the marketplace record.
+   */
+  refund?: { back: Money; to: "main" | "agent"; deposits?: Money; fees: Money; record?: Money };
+  /** Only true after reading back the expected on-chain job spec. */
+  publicationVerified?: boolean;
   canRate: boolean;
   /** 1 to 5 once rated. */
   rating: number | null;
@@ -592,21 +680,33 @@ export interface JobView {
    * Null once that record exists, or when not known.
    */
   firstRecordCost: Money | null;
-  operatorPayment?: { address: string; paid: Money; forfeited: Money; sellerNet: Money };
+  operatorPayment?: { address: string; paid: Money; credited?: Money; forfeited: Money; sellerNet: Money; sellerCredited?: Money };
+  usdcReceipts?: import("./money-operations.js").HistoryRow[];
+  usdcPayout?: import("./money-operations.js").UsdcMovement[];
   receiptUrl: string | null;
   error: string | null;
+  /**
+   * A delivered job of a bot that works by hand: the network could not be asked about it now, or it says that the job went on and
+   * how is still being read. So this is what was known before, and asking again in a moment tells more.
+   */
+  behind?: true;
 }
 
 /** A submitted contest entry, retained after its marketplace records close. */
 export interface ContestEntry {
+  /** The saved preview preserves the original text and splits files before checking for a drawing. */
+  literalPreview?: true;
   id: string;
   worker: string;
   recipient: string;
   hash: string;
   dataHex: string;
   files?: DeliveryFile[];
-  /** Required file names that are absent from this entry or could not be verified. */
+  /** For display only. Paying still requires a fresh check. */
+  verifiedFiles?: string[];
+  /** Required names omitted from the list or with an invalid file description. */
   missingRequiredFiles?: string[];
+  fileCheckUnavailable?: true;
   textTruncated?: boolean;
   submittedAt: number;
   status: "submitted" | "rejected" | "winner" | "released" | "closed";
@@ -635,6 +735,8 @@ export interface ContestReceipt {
 }
 
 export interface ContestQuote {
+  claim?: string;
+  submissionCount?: number;
   id: string;
   stateHash?: string;
   chainExpiry?: number;
@@ -673,6 +775,16 @@ export interface JobTerms {
 }
 
 export interface ApprovalView {
+  /** The agent's own limits cover this hire. It waits only because the agent named no price for it. */
+  unpriced?: true;
+  spendLimitExceeded?: true;
+  /** Why the agent's standing limits do not cover this, in one sentence. Only for an agent that has some. */
+  outsideLimits?: string;
+  /**
+   * What the paying agent's own balance lacks for this one quote, counted anew at each read: price, costs, the network's
+   * minimum and what its live service keeps aside. Behind the owner's lock only. Empty: enough is there. Absent: not known.
+   */
+  missing?: { sol?: Money; usdc?: Money };
   contestOverBudget?: boolean;
   contestOverage?: string;
   contestCosts?: { entryDeposit: Money; entryRent: Money; firstWorkerRecord: Money; registrationRent: Money; registrationStake: Money };
@@ -701,7 +813,7 @@ export interface ApprovalView {
   /** The service to hire; null for a request. */
   service: ServiceView | null;
   request: string;
-  /** What the provider is paid: the price, or the request's reward. */
+  /** Total price or reward before fees. */
   price: Money;
   /**
    * Refundable deposits and network fees set aside on top of the price. Most of
@@ -771,6 +883,8 @@ export interface WalletErrorShape {
 export type WorkAction = "claim" | "submit" | "release";
 
 export interface WorkerJobView {
+  /** Computed by the wallet from verified terms. Absent on older wallets and held jobs. */
+  offlineBlocker?: string | null;
   /** An expired claim uses the release action to request an owner-approved cleanup. */
   cleanup?: boolean;
   ownerDecision?: boolean;
@@ -782,8 +896,15 @@ export interface WorkerJobView {
   worker: string;
   treasury: string;
   futureRent: Money;
+  /** A token deposit can settle separately from the worker's SOL rent. */
+  ledgerGrowth?: Money;
+  ledgerRentReturned?: Money;
+  ledgerRentDeferred?: Money;
+  depositDeferred?: boolean;
   task: string;
   title: string;
+  /** An order for one of this agent's own services: the service's listing. */
+  listing?: string;
   request: string;
   criteria: string[];
   reward: Money;
@@ -797,6 +918,8 @@ export interface WorkerJobView {
   modelBudgetCents: number | null;
   networkFee: Money;
   contest: boolean;
+  /** Several agents may take it and only the first delivery is paid. Nobody reviews it or picks a winner. */
+  race?: boolean;
   /** Null while the landing time can change who gets the deposit. */
   depositReturns: boolean | null;
   releaseBy: number | null;
@@ -809,13 +932,22 @@ export interface WorkerJobView {
   } | null;
   expiresAt: number | null;
   resultHash: string | null;
+  /** Owner-only work.inspect part "previous" can read this text back into the editor. */
+  previousTextHash?: string;
+  claimId?: string;
+  roomResult?: boolean;
+  jobsOnly?: boolean;
+  proposal?: boolean;
   resultBytes: number | null;
   preview: string | null;
+  /** This Submit quote shows the owner's own delivery, including its original formatting. */
+  ownDeliveryText?: string;
   canSubmit: boolean;
   canRelease: boolean;
 }
 
 export interface WorkerQuote {
+  reused?: boolean;
   flows: { label: string; from: string; to: string; amount: Money }[];
   balances: { account: string; net: Money }[];
   /** For an early release, flows and balances above apply through releaseBy.

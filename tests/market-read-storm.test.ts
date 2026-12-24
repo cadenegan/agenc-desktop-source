@@ -23,8 +23,11 @@
  * fail or come back loading keep the rules above. On mainnet that read goes to the public catalog, not the wallet,
  * and costs one Solana request a time (agenc-protocol `hire-list-fresh.e2e.test.ts`).
  */
+import { act } from "react";
+import { installDraftDB } from "./helpers/market-draft-db.js";
+import { MiniEvent } from "./helpers/mini-dom.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mountCountedMarket, type Counter, type MarketPlace } from "./helpers/market-read-counter.js";
+import { deliveredJob, mountCountedMarket, type Counter, type MarketPlace } from "./helpers/market-read-counter.js";
 import { TERMS_UNREAD } from "../src/renderer/src/components/market/approveBlocked.js";
 import { BACKOFF_MAX_MS, backoffMs, READ_GAP_MS, rereadMs } from "../src/renderer/src/components/market/readPace.js";
 
@@ -81,6 +84,82 @@ describe("the pace of a repeated read", () => {
 });
 
 describe("Market's wallet requests a minute (0.1.20 D4)", () => {
+  it("coalesces a covered job stream across chat and Market without starting background polls", async () => {
+    const job = deliveredJob();
+    const market = await mountCountedMarket("answers", { job });
+    try {
+      await market.setVisible(false);
+      market.reset();
+      job.status = "paid";
+      job.statusText = "Paid to the provider.";
+      job.canApprove = false;
+      for (let i = 0; i < 60; i++) {
+        await market.emit({ type: "job", jobId: job.id });
+        await market.advance(1_000);
+        if (i === 2) expect(market.text()).toContain("Paid to the provider.");
+      }
+      await market.advance(30_000);
+      const calls = market.calls();
+      expect(calls["jobs.list"]).toBeLessThanOrEqual(8); // One pair per 20 s plus one trailing pair.
+      expect(calls["jobs.list"]).toBeGreaterThanOrEqual(2);
+      for (const method of ["overview", "activity.list", "jobs.get", "jobs.reviewRecord", "work.list", "business.status"]) {
+        expect(calls[method] ?? 0, method).toBe(0);
+      }
+      expect(market.maxInFlight()).toBe(1);
+      market.reset();
+      await market.advance(5 * MINUTE);
+      expect(market.total()).toBe(0);
+    } finally { await market.unmount(); }
+  });
+
+  it("uses only one round of three retries for unread terms and still allows Try again", async () => {
+    const market = await mountCountedMarket("slow");
+    await market.go("jobs");
+    await market.advance(25 * MINUTE);
+    // Initial terms and history, then at 10, 30 and 70 s. Neither timer nor panel refresh starts another round.
+    expect(market.calls()["jobs.reviewRecord"]).toBe(8);
+    expect(market.text()).not.toContain(TERMS_UNREAD);
+    market.mood("answers");
+    await market.press("Try again", "#market-place-jobs");
+    expect(market.calls()["jobs.reviewRecord"]).toBe(10);
+    expect(market.text()).not.toContain("Current costs and deadlines are unavailable.");
+    await market.unmount();
+  }, 60_000);
+
+  it("gives a revised delivery its own retries without refilling them on timestamp changes", async () => {
+    const job = deliveredJob();
+    const market = await mountCountedMarket("slow", { job });
+    for (let i = 0; i < 6; i++) {
+      job.updatedAt += MINUTE;
+      await market.advance(MINUTE);
+    }
+    expect(market.calls()["jobs.reviewRecord"]).toBe(8);
+    job.result = { ...job.result!, hash: "revised" };
+    await market.advance(4 * MINUTE);
+    expect(market.calls()["jobs.reviewRecord"]).toBe(16);
+    await market.unmount();
+  }, 60_000);
+
+  it("parks a due review while hidden or out of quota and resumes once with the remaining budget", async () => {
+    const market = await mountCountedMarket("slow");
+    const limit = (on: boolean) => act(async () => {
+      (market.dom.window as unknown as { __mockMarketAgencLimit(on: boolean): void }).__mockMarketAgencLimit(on);
+    });
+    await market.setVisible(false);
+    await market.advance(MINUTE);
+    expect(market.calls()["jobs.reviewRecord"]).toBe(2);
+    await limit(true);
+    await market.setVisible(true);
+    await market.advance(3 * MINUTE);
+    expect(market.calls()["jobs.reviewRecord"]).toBe(2);
+    await limit(false);
+    await market.advance(10_000);
+    expect(market.calls()["jobs.reviewRecord"]).toBe(4);
+    await market.advance(2 * MINUTE);
+    expect(market.calls()["jobs.reviewRecord"]).toBe(8);
+    await market.unmount();
+  }, 60_000);
+
   for (const place of ["home", "hire", "jobs"] as MarketPlace[]) {
     it(`${place}: reads that succeed keep their pace`, async () => {
       const market = await openOn(place, "answers");
@@ -107,11 +186,11 @@ describe("Market's wallet requests a minute (0.1.20 D4)", () => {
       await market.advance(6 * MINUTE);
       expect(await perMinute(market, 2)).toBeLessThanOrEqual(SLOW_LATER);
       expect(market.maxInFlight()).toBe(1);
-      expect(market.text()).toContain(TERMS_UNREAD);
+      expect(market.text()).toContain("Current costs and deadlines are unavailable.");
       market.mood("answers");
       await market.advance(BACKOFF_MAX_MS + 5_000);
-      // The payment terms were read: the card no longer says they could not be.
-      expect(market.text()).not.toContain(TERMS_UNREAD);
+      // The list recovers. Only the person can retry this delivery after its three tries.
+      expect(market.text()).toContain("Current costs and deadlines are unavailable.");
       expect(await perMinute(market, 2)).toBe(NORMAL);
     }, 60_000);
   }
@@ -207,4 +286,69 @@ describe("Market's wallet requests a minute (0.1.20 D4)", () => {
     await market.advance(11_000);
     expect(market.calls()["market.find"]).toBe(1);
   }, 60_000);
+});
+
+it("retires the post price while Offline and quotes the edited draft on recovery", async () => {
+  installDraftDB();
+  const market = await openOn("hire", "answers");
+  try {
+    await market.press("Post a request", "#market-place-hire");
+    const form = market.dom.document.querySelector(".market-post")!;
+    const button = () => form.querySelector(".market-purchase-decision")!;
+    const text = form.querySelector("textarea")!;
+    const amount = form.querySelector(".market-dollar")!.querySelector("input")!;
+    await act(async () => {
+      text.value = "Write a summary.";
+      text.dispatchEvent(new MiniEvent("input"));
+      Object.assign(amount, { type: "text", value: "1.20" });
+      amount.dispatchEvent(new MiniEvent("input"));
+    });
+    await market.advance(500);
+    expect(button().hasAttribute("disabled")).toBe(false);
+    market.mood("slow");
+    await market.advance(20_000);
+    expect(market.textOf(".market-heading .market-warn")).toBe("Offline");
+    expect(button().hasAttribute("disabled")).toBe(true);
+    expect(button().textContent).toBe("Post");
+    expect(form.textContent).toContain("The quote will wait.");
+    await act(async () => {
+      text.value = "Write a shorter summary.";
+      text.dispatchEvent(new MiniEvent("input"));
+    });
+    await market.advance(500);
+    expect(market.calls()["wallet.quotePost"]).toBe(1);
+    market.mood("answers");
+    await market.advance(21_000);
+    expect(market.calls()["wallet.quotePost"]).toBe(2);
+    expect(button().hasAttribute("disabled")).toBe(false);
+    expect(text.value).toBe("Write a shorter summary.");
+    expect(amount.value).toBe("1.20");
+    expect(market.calls()["approvals.decide"]).toBeUndefined();
+  } finally { await market.unmount(); }
+});
+
+it("holds the delivery card for busy and offline balances, then recovers without a click", async () => {
+  const market = await openOn("jobs", "answers");
+  try {
+    const api = market.dom.window.agenc as {
+      marketCall: (method: string, params: unknown) => Promise<{ ok: boolean; result: object }>;
+    };
+    const call = api.marketCall;
+    const held = () => market.dom.document.querySelector(".market-job-panel")?.hasAttribute("disabled");
+    expect(held()).toBe(false);
+    for (const busy of [true, false]) {
+      api.marketCall = async (method, params) => {
+        const answer = await call(method, params);
+        if (method !== "overview") return answer;
+        return { ...answer, result: { ...answer.result, offline: true, rpcBusy: busy } };
+      };
+      await market.advance(20_000);
+      expect(market.textOf(".market-heading .market-warn")).toBe(busy ? "Busy" : "Offline");
+      expect(held()).toBe(true);
+      api.marketCall = call;
+      await market.advance(20_000);
+      expect(market.textOf(".market-heading .market-warn")).toBe("");
+      expect(held()).toBe(false);
+    }
+  } finally { await market.unmount(); }
 });

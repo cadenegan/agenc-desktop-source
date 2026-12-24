@@ -8,8 +8,9 @@
  * Words only, from the wallet's own figures in cents: nothing here decides,
  * sends or checks anything, and no SOL is named.
  */
+import { approvalPayerName, receiptAmount, usdcSellerFigures } from "../../shared/market.js";
 import type { ApprovalView, EarnFundingQuote, Money } from "../../vendor/agenc-wallet/types.js";
-import { formatUsd } from "../../vendor/agenc-wallet/format.js";
+import { formatUsd, exactAmount } from "../../vendor/agenc-wallet/format.js";
 import type { WalletClient } from "../../vendor/agenc-wallet/socket-client.js";
 
 export interface FigureLine {
@@ -56,7 +57,7 @@ export const PLAIN_SENTENCES =
  * stood under the card's "Live" and "Job taken").
  */
 export const WHILE_A_CARD_WAITS =
-  "What you tell the user about a card must stay true after they answer it, yes or no: say what you asked for, its figures, and that the card in this chat shows what happens. Never call the card or what it asks for waiting, pending, not live or not posted yet, and never promise to check, list or follow up once they answer: no turn of yours runs when they do. Never say that nothing has been sent, that something is not on offer or not set up yet, or anything else their answer will make false. " + PLAIN_SENTENCES;
+  "Say what you asked for and give its figures. Direct the user to Waiting for you in Market. If the card also appears in chat, they can answer it there. Keep your words true after either answer. Never call the card or what it asks for waiting, pending, not live or not posted yet. Never promise to check, list or follow up once they answer. No turn of yours runs when they do. Never say that nothing has been sent, that something is not on offer or not set up yet, or anything else their answer will make false. " + PLAIN_SENTENCES;
 
 /**
  * The person's words, not the tool's (rt13-a bug 4, rt12-a): the tool texts
@@ -64,7 +65,7 @@ export const WHILE_A_CARD_WAITS =
  * ids; an agent's own fee split disagreed with the card's lines.
  */
 export const PERSON_WORDS =
-  "To the user, say \"your main balance\", names and dollars, never \"the user's main balance\"; ids are for your own tool calls, never in your words to the user. Every figure you tell the user is one of the card's own lines or totals from a tool result; never split or add up fees of your own.";
+  'To the user, say "your main balance". Use names and keep the currency on each card. Job ids are for your own tool calls. Every figure you tell the user is one of the card\'s own lines or totals from a tool result. Never split or add up fees of your own.';
 
 
 export function centsOf(money: Money | null | undefined): number | null {
@@ -156,6 +157,7 @@ function sellerFundingLines(quote: EarnFundingQuote): FigureLine[] {
   const parts: [string, Money | undefined][] = [
     ["Stake held until you retire it", seller.lockedStake],
     ["Kept as rent and fees", sum([seller.registrationRent, seller.listingRent, seller.moderationRent, seller.firstClaimRecordRent, seller.setupFees, quote.transferFee])],
+    ["USDC account rent", seller.usdcAccountRent],
     ["Reserved for running jobs", sum([seller.claimDeposits, seller.refundableClaimRent, seller.feeReserve, quote.networkReserve])],
   ];
   const shown = parts.filter((part): part is [string, Money] => nonZero(part[1]));
@@ -194,6 +196,16 @@ export function setupFigures(quote: EarnFundingQuote): CardFigures | null {
  * `shortOfferCard`): the price per hire, then the funding's open lines.
  */
 export function offerFigures(quote: EarnFundingQuote): CardFigures | null {
+  const tokenSetup = usdcSellerFigures(quote);
+  if (tokenSetup) {
+    const { moves, accountRent } = tokenSetup;
+    const price = quote.sellerFunding?.price ?? quote.offerPrice;
+    const lines = [...(price ? [{ label: "Price per hire", amount: price.mint || price.usdCents == null ? receiptAmount(price) : formatUsd(price.usdCents) }] : []),
+      ...tokenSetup.lines];
+    const words = [`Moves ${moves} from your main balance`, ...lines.map(line => `${line.label} ${line.amount}`),
+      ...(accountRent ? [`${accountRent.label} ${accountRent.amount}`] : [])].join(". ") + ".";
+    return { moves, from: "your main balance", lines, words };
+  }
   const figures = setupFigures(quote);
   if (figures === null) return null;
   const price = lineOf("Price per hire", quote.sellerFunding?.price ?? quote.offerPrice ?? undefined);
@@ -208,7 +220,7 @@ export function offerFigures(quote: EarnFundingQuote): CardFigures | null {
 }
 
 /** The card's name for the buyer's first cancellation or turn-down record (chatCardWords.ts IF_NEEDED_LABEL). */
-export const IF_NEEDED_LABEL = "First cancellation or turn-down, paid only if needed";
+export const IF_NEEDED_LABEL = "Only if you cancel or turn it down, the first time";
 
 /**
  * A hire's or a request's figures, exactly the open lines of its chat card
@@ -228,12 +240,26 @@ export function contestRegistrationLines(approval: Pick<ApprovalView, "contestCo
   return [[CREATOR_RENT_LABEL, costs.registrationRent], [CREATOR_STAKE_LABEL, costs.registrationStake]];
 }
 
-export function approvalFigures(given: ApprovalView): CardFigures | null {
+export function approvalFigures(given: ApprovalView, main?: boolean): CardFigures | null {
+  // A pending tool call can return just the approval id before the full quote.
+  if (!given.price) return null;
   const ifNeeded = nonZero(given.cancellationRent) ? given.cancellationRent : undefined;
   const approval = ifNeeded === undefined ? given : withoutIfNeeded(given, ifNeeded);
   const request = approval.service === null;
   const priceLabel = request ? "Reward" : "Price";
-  const totalMoney = approval.total ?? sum([approval.price, approval.deposits]);
+  const totalMoney = approval.total ?? (approval.price.mint
+    ? approval.deposits
+    : sum([approval.price, approval.deposits]));
+  if (approval.price.mint) {
+    const from = approvalPayerName(given, main);
+    if (from === null || !totalMoney || totalMoney.mint != null) return null;
+    const price = receiptAmount(approval.price);
+    const moves = price + " + " + exactAmount(totalMoney);
+    const lines = [{label:priceLabel,amount:price},
+      {label:"SOL costs and deposits",amount:exactAmount(totalMoney)},
+      ...(approval.marketFee ? [{label:"Marketplace share of the price",amount:receiptAmount(approval.marketFee.amount)}] : [])];
+    return { moves, from, lines, words: cardWords(`Moves ${moves} from ${from}`, lines) };
+  }
   const fromMain = nonZero(approval.fromMain);
   const moving = fromMain ? approval.fromMain : totalMoney;
   const movesCents = centsOf(moving);
@@ -252,8 +278,8 @@ export function approvalFigures(given: ApprovalView): CardFigures | null {
     // (QA 0.1.21: "Moves $3.98" over lines that came to $2.50).
     const registration = contestRegistrationLines(approval).map(([label, money]) => lineOf(label, money)).filter(present);
     lines = [
-      lineOf("Deposit, returned when the job ends", deposit),
-      lineOf("Rent kept by the marketplace", approval.retainedRent),
+      lineOf("Comes back when the job is over", deposit),
+      lineOf("Kept for the marketplace's records", approval.retainedRent),
       first ? { ...first, part: true as const } : null,
       ...registration,
       networkCents !== null && networkCents >= 1 ? lineOf("Network fees", network) : null,
@@ -269,7 +295,7 @@ export function approvalFigures(given: ApprovalView): CardFigures | null {
   } else {
     // An older wallet's quote, as the card shows it: the fee keeps its own rounding, what comes back takes the cent left over.
     const returned = approval.refundableDeposit ?? minus(approval.deposits, approval.fees);
-    const back = lineOf("Comes back when the job ends", returned);
+    const back = lineOf("Returns after cleanup", returned);
     const fees = lineOf("Fees, not returned", approval.fees);
     lines = [back, fees, share, lineOf(IF_NEEDED_LABEL, ifNeeded)].filter(present);
     const evened: [FigureLine, Money][] = [...(fees ? [[fees, approval.fees] as [FigureLine, Money]] : []), ...(back ? [[back, returned] as [FigureLine, Money]] : [])];
@@ -301,7 +327,7 @@ function withoutIfNeeded(approval: ApprovalView, ifNeeded: Money): ApprovalView 
     ...approval,
     deposits: minus(approval.deposits, ifNeeded),
     fees: minus(approval.fees, ifNeeded),
-    fromMain: nonZero(approval.fromMain) ? minus(approval.fromMain, ifNeeded) : approval.fromMain,
+    fromMain: !approval.fromMain?.mint && nonZero(approval.fromMain) ? minus(approval.fromMain, ifNeeded) : approval.fromMain,
     ...(approval.total !== undefined && { total: minus(approval.total, ifNeeded) }),
   };
 }
@@ -332,7 +358,8 @@ export function watchingApproval(client: WalletClient): { readonly client: Walle
 /** A hire's or a request's answer with its card's figures: in its message, and as `card_figures`. A refusal or a no is left as it is. */
 export function withApprovalFigures<T extends { ok: boolean; message?: unknown }>(answer: T, approval: ApprovalView | null): T {
   if (approval === null || !answer.ok || typeof answer.message !== "string") return answer;
-  const figures = approvalFigures(approval);
+  const payer = "paid_from" in answer ? answer.paid_from : undefined;
+  const figures = approvalFigures(approval, payer === "main_balance" ? true : payer === "agent_own_money" ? false : undefined);
   if (figures === null) return answer;
   return { ...answer, message: `${answer.message} ${figures.words} ${REPEAT_FIGURES}`, card_figures: figures };
 }

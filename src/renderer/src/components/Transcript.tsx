@@ -1,3 +1,5 @@
+import { attachFind } from "./chatFind.js";
+import "./chatFind.css";
 import { TurnAnnouncements } from "./timeline/TurnAnnouncements.js";
 import { ProviderWaitNotice, providerWaitReason } from "./timeline/ProviderWaitNotice.js";
 import { turnExtraFor } from "../turnExtras.js";
@@ -27,6 +29,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { SentText } from "./SentText.js";
 import { settingsCache } from "../settingsData.js";
 import { useBrowserSuspension } from "../useBrowserSuspension.js";
 
@@ -1409,14 +1412,16 @@ function SelectionMenu({
             ? range.commonAncestorContainer
             : range.commonAncestorContainer.parentElement;
         const messageEl = anchor?.closest("[data-item-id]") ?? null;
+        // The sent bubble also contains controls. Copy only its complete, unclipped text.
+        const plain = messageEl?.querySelector(".msg-user-text")?.textContent ?? messageEl?.textContent ?? text;
         const itemId = messageEl?.getAttribute("data-item-id") ?? "";
         const rect = range.getBoundingClientRect();
         setMenu({
           top: Math.min(rect.bottom + 8, window.innerHeight - 200),
           left: Math.max(8, Math.min(rect.left, window.innerWidth - 250)),
           text,
-          messagePlain: messageEl?.textContent ?? text,
-          messageRaw: rawTextById.get(itemId) ?? messageEl?.textContent ?? text,
+          messagePlain: plain,
+          messageRaw: rawTextById.get(itemId) ?? plain,
         });
       }, 0);
     };
@@ -1777,7 +1782,8 @@ export function promptNavigationItemsFrom(
 type UserItem = Extract<TranscriptItem, { kind: "user" }>;
 const NO_MEDIA: readonly string[] = [];
 
-const ChatUserMessage = memo(function ChatUserMessage({ item, mediaPaths, onRetry, streaming, openPicture, cwd, restore, sendFailureHidden = false }: {
+const ChatUserMessage = memo(function ChatUserMessage({ item, mediaPaths, onRetry, streaming, openPicture, cwd, restore, textOnly, sendFailureHidden = false }: {
+  readonly textOnly?: boolean;
   readonly item: UserItem;
   /** The turn's own Failed line already says why this send was refused. */
   readonly sendFailureHidden?: boolean;
@@ -1802,7 +1808,7 @@ const ChatUserMessage = memo(function ChatUserMessage({ item, mediaPaths, onRetr
       {...(hasVoice ? { "data-voice-message": "true" } : {})}
     >
       {pictures.length > 0 && <PictureStrip compact part={{ id: item.id, paths: pictures, origin: "attached" }} onOpen={openPicture} />}
-      <FileCards paths={attachedFilesFrom(item.text)} inDesktop />
+      {!textOnly && <FileCards paths={attachedFilesFrom(item.text)} inDesktop />}
       <MediaStrip
         paths={mediaPaths.filter(path => mediaKind(path) !== "image")}
         align="end"
@@ -1811,7 +1817,7 @@ const ChatUserMessage = memo(function ChatUserMessage({ item, mediaPaths, onRetr
       />
       {hasVisibleCopy && (
         <div className={`msg-user${item.delivery === "failed" ? " failed" : ""}`}>
-          <div className="msg-user-text">{renderUserTextWithMentions(presentation.text)}</div>
+          <SentText>{renderUserTextWithMentions(presentation.text)}</SentText>
         </div>
       )}
       {item.delivery === "failed" && !sendFailureHidden && (
@@ -1835,7 +1841,7 @@ const EMPTY_MESSAGE_PATHS: Readonly<Record<string, ResolvedMessagePath>> = Objec
 const messagePathCache = new Map<string, Readonly<Record<string, ResolvedMessagePath>>>();
 
 type AssistantRunProps = Pick<ComponentProps<typeof Markdown>,
-  "incremental" | "runTurnComplete" | "runSessionId" | "runMessageId" | "runPlatform" | "terminalAvailable" | "runShells">;
+  "inertLinks" | "incremental" | "runTurnComplete" | "runSessionId" | "runMessageId" | "runPlatform" | "terminalAvailable" | "runShells">;
 
 const AssistantMarkdown = memo(function AssistantMarkdown({ text, live, cwd, onMedia, inDesktop = false, ...run }: {
   readonly text: string;
@@ -1893,6 +1899,7 @@ function SessionOpening({ sessionKey }: { readonly sessionKey?: string }): React
 
 export function Transcript({
   items: rawItems,
+  textOnly = false,
   opening = false,
   announcedError,
   streaming,
@@ -1900,6 +1907,7 @@ export function Transcript({
   ticker,
   cwd,
   sessionKey,
+  findInChat = false,
   sentMessage,
   onAttachSelection,
   onRetry,
@@ -1923,6 +1931,8 @@ export function Transcript({
   unanswered,
 }: {
   readonly items: readonly TranscriptItem[];
+  /** A browser has no local media protocol, native file handler or browser pane. */
+  readonly textOnly?: boolean;
   /** Timeline: controls under a person's message (the turn's restore). Absent: nothing is drawn. */
   readonly userTools?: (item: Extract<TranscriptItem, { kind: "user" }>) => ReactNode;
   readonly opening?: boolean;
@@ -1968,6 +1978,8 @@ export function Transcript({
   readonly timelineTurns?: readonly ChatTurn[];
   /** Changes when the user switches sessions: scroll state starts over. */
   readonly sessionKey?: string;
+  /** Only the active session owns the Find shortcut. */
+  readonly findInChat?: boolean;
   readonly sentMessage?: number;
   /** Hands a text selection to the composer as quoted context. */
   readonly onAttachSelection?: (text: string) => void;
@@ -1998,7 +2010,7 @@ export function Transcript({
     [rawItems, streaming, timeline, timelineExtras],
   );
   // Work this chat handed to other agents (delegation): drawn on the turn that started it.
-  const delegationJobs = useDelegationJobs(timeline);
+  const delegationJobs = useDelegationJobs(timeline && !textOnly);
   const continuedNoticesRef = useRef(new Set<string>());
   useEffect(() => {
     continuedNoticesRef.current.clear();
@@ -2010,6 +2022,14 @@ export function Transcript({
     [items, showCostInGoals, markdownOf],
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
+  // The legacy transcript also renders as static HTML. Only the mounted chat is a focus destination.
+  useEffect(() => {
+    const history = containerRef.current;
+    if (!history) return;
+    history.tabIndex = -1;
+    history.setAttribute("role", "region");
+    history.setAttribute("aria-label", "Chat history");
+  }, []);
   const stickRef = useRef(true);
   const promptNavigationInFlightRef = useRef(false);
   const promptNavigationTimerRef = useRef<number | null>(null);
@@ -2023,6 +2043,17 @@ export function Transcript({
   useAnswerRowPeek(containerRef, timeline);
   // Timeline: a sent message moves near the top and the answer fills the view under it.
   const sendAnchor = useSendAnchor(containerRef, timeline, (distance) => setAtBottom(distance < 90));
+
+  const findHost = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!findInChat || !findHost.current || !containerRef.current) return;
+    return attachFind(containerRef.current, findHost.current, () => {
+      sendAnchor.release();
+      stickRef.current = false;
+      setAtBottom(false);
+    });
+  }, [findInChat, sessionKey, sendAnchor]);
+
   const personMessages = timeline ? items.reduce((count, item) => count + (item.kind === "user" ? 1 : 0), 0) : 0;
   // The newest item is a message of the person's that nothing answers yet: a turn being started.
   const newestItem = timeline ? items[items.length - 1] : undefined;
@@ -2084,7 +2115,7 @@ export function Transcript({
   // Consecutive media-only tool items merge into one scrollable strip.
   const pictureReferences = new Map<string, string[]>();
   const mediaByItem = new Map<string, string[]>();
-  {
+  if (!textOnly) {
     let seen = new Set<string>();
     let previousMediaTool: string | null = null;
     for (const item of items) {
@@ -2157,7 +2188,7 @@ export function Transcript({
      in their closing summary, and a second card says nothing new. */
   const linksByItem = new Map<string, string[]>();
   const localPages: string[] = [];
-  {
+  if (!textOnly) {
     const seen = new Set<string>();
     for (const item of items) {
       if (item.kind !== "assistant") continue;
@@ -2786,6 +2817,7 @@ export function Transcript({
        padding, so text vanishes in that space and never reads through
        the label. */
     <div className={`transcript-zone${timeline ? " timeline-chat" : ""}${streaming ? " streaming" : ""}`} aria-busy={opening}>
+    {findInChat && <div ref={findHost} className="chat-find-host" />}
     {timeline && <TurnAnnouncements key={`announcements-${sessionKey ?? ""}`} turn={liveTurn} opening={opening} sent={sentMessage} announcedError={announcedError}
       markdown={item => markdownOf(item, showCostInGoals)} activity={spokenActivity()} />}
     {opening && <SessionOpening key={sessionKey} sessionKey={sessionKey} />}
@@ -2863,7 +2895,7 @@ export function Transcript({
               const sentAt = times?.get(item.id);
               return <Fragment key={item.id}>
                 {sentAt !== undefined && <TurnTime at={sentAt} />}
-                <ChatUserMessage item={item} mediaPaths={mediaPaths} cwd={cwd} openPicture={openPicture}
+                <ChatUserMessage item={item} textOnly={textOnly} mediaPaths={mediaPaths} cwd={cwd} openPicture={openPicture}
                   restore={userTools?.(item)} onRetry={failed ? onRetry : undefined} streaming={failed && streaming}
                   sendFailureHidden={failed && (plan?.hiddenSendFailures.has(item.id) ?? false)} />
               </Fragment>;
@@ -2878,7 +2910,7 @@ export function Transcript({
               <div
                 className={`msg-user${item.delivery === "failed" ? " failed" : ""}`}
               >
-                {hasVisibleCopy && <div className="msg-user-text">{renderUserTextWithMentions(presentation.text)}</div>}
+                {hasVisibleCopy && <SentText>{renderUserTextWithMentions(presentation.text)}</SentText>}
                 {pictures.length > 0 && <PictureStrip compact part={{ id: item.id, paths: pictures, origin: "attached" }} onOpen={openPicture} />}
               </div>
             ) : null;
@@ -2890,7 +2922,7 @@ export function Transcript({
                 {...(hasVoice ? { "data-voice-message": "true" } : {})}
               >
                 {bubble}
-                <FileCards paths={attachedFilesFrom(item.text)} />
+                {!textOnly && <FileCards paths={attachedFilesFrom(item.text)} />}
                 {item.delivery === "failed" && (
                   <div className="msg-send-failed">
                     <span>{item.failure ?? "Message was not sent."}</span>
@@ -2935,6 +2967,7 @@ export function Transcript({
               <div className="msg-assistant" key={item.id} data-item-id={item.id}>
                 <AssistantMarkdown
                   incremental={timeline}
+                  inertLinks={textOnly}
                   inDesktop={timeline}
                   text={markdownOf(item, showCostInGoals)}
                   live={streaming && lastAssistant?.id === item.id}
@@ -2995,7 +3028,7 @@ export function Transcript({
                 {paths.length > 0 ? (
                   <MediaStrip paths={paths} onOpen={openPicture} cwd={cwd} />
                 ) : null}
-                {item.displayAttachments?.filter(a => !groupedTools.has(item.id) || a.kind !== "image").map((attachment, index) => <DisplayAttachment key={`${attachment.id}:${index}`} attachment={attachment} toolName={item.toolName} sessionId={sessionKey} onOpenImage={openPicture} />)}
+                {!textOnly && item.displayAttachments?.filter(a => !groupedTools.has(item.id) || a.kind !== "image").map((attachment, index) => <DisplayAttachment key={`${attachment.id}:${index}`} attachment={attachment} toolName={item.toolName} sessionId={sessionKey} onOpenImage={openPicture} />)}
               </Fragment>
             );
           }

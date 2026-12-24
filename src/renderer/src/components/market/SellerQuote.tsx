@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { EarnFundingQuote, Money } from "../../../../vendor/agenc-wallet/types.js";
 import type { SellerOfferInput } from "../../../../vendor/agenc-wallet/protocol.js";
 import type { SellerTerms, SellerProceeds } from "../../../../vendor/agenc-wallet/seller-terms.js";
-import { formatUsd } from "../../../../vendor/agenc-wallet/format.js";
+import { exactAmount, formatUsd } from "../../../../vendor/agenc-wallet/format.js";
+import { minimumPayText, receiptAmount, usdcSellerFigures } from "../../../../shared/market.js";
 import { marketCall, marketDollars, MarketError, setEarning } from "../../market.js";
 import { atPriceRate, capabilityWords } from "./sellerAmounts.js";
 import { centsOf, centsText, sellerLines } from "./chatCardWords.js";
@@ -11,6 +12,7 @@ import { durationWords } from "./plainWords.js";
 import "./chat-cards.css";
 
 export function exactMoney(money: Money): string {
+  if (money.mint) return receiptAmount(money);
   const digits = money.lamports.padStart(10, "0");
   const fraction = digits.slice(-9).replace(/0+$/, "");
   const native = digits.slice(0, -9) + (fraction ? "." + fraction : "") + " SOL";
@@ -25,20 +27,23 @@ export function SellerDetails({
   terms,
   price,
   proceeds,
+  buyer = false,
 }: {
   terms: Partial<SellerTerms>;
   price: Money;
   proceeds?: SellerProceeds;
+  /** For whoever hires: the quote below says who gets what of the price, so here it stands behind Details. */
+  buyer?: boolean;
 }) {
   const roundedToZero = !!terms.operatorFeeBps && proceeds?.operatorFee.lamports === "0";
   // Real test 8: dollars and words in the open; the exact SOL figures and the operator's address behind Details.
-  const operatorLabel = `${roundedToZero ? "Operator receives" : "Operator fee"} (${(terms.operatorFeeBps ?? 0) / 100}%)`;
+  const operatorLabel = `${roundedToZero ? "Operator receives" : "Operator share"} (${(terms.operatorFeeBps ?? 0) / 100}%)`;
   const exact: (readonly [string, Money])[] = [["Price per hire", price]];
   if (proceeds) {
-    exact.push([operatorLabel, proceeds.operatorFee]);
+    if (terms.operatorFeeBps) exact.push([operatorLabel, proceeds.operatorFee]);
     if (proceeds.marketFee) exact.push(["Estimated marketplace fee", proceeds.marketFee]);
     if (proceeds.sellerNet) exact.push(["Seller keeps after fees, estimated", proceeds.sellerNet]);
-    if (proceeds.sellerNetIfForfeited) exact.push(["Seller keeps if the operator cannot receive the fee", proceeds.sellerNetIfForfeited]);
+    if (!price.mint && proceeds.sellerNetIfForfeited) exact.push(["Seller keeps if the operator cannot be paid", proceeds.sellerNetIfForfeited]);
   }
   return (
     <>
@@ -73,7 +78,7 @@ export function SellerDetails({
       )}
       {terms.maxOpenJobs !== undefined && (
         <div>
-          <dt>Concurrent hires</dt>
+          <dt>Jobs at the same time</dt>
           <dd>{terms.maxOpenJobs || "Unlimited"}</dd>
         </div>
       )}
@@ -84,23 +89,25 @@ export function SellerDetails({
         </div>
       )}
       {terms.childPolicy && <div><dt>Permitted suppliers</dt><dd>{terms.childPolicy.allowedListings.join(", ")}.
-        Total limit {dollarsOnly(atPriceRate(terms.childPolicy.maxDebitLamports, price))}. Keep {durationWords(terms.childPolicy.returnBeforeSecs)} for delivery.</dd></div>}
+        Total limit {price.mint ? exactAmount({ lamports: terms.childPolicy.maxDebitLamports, usdCents: null })
+          : dollarsOnly(atPriceRate(terms.childPolicy.maxDebitLamports, price))}. Keep {durationWords(terms.childPolicy.returnBeforeSecs)} for delivery.</dd></div>}
       {terms.operator && (
         <div>
           <dt>Operator</dt>
           <dd>Takes a share, named in Details</dd>
         </div>
       )}
-      {proceeds && (
+      {proceeds && !buyer && (
         <>
-          <div>
+          {!!terms.operatorFeeBps && <div>
             <dt>{operatorLabel}</dt>
             <dd><Dollars amount={proceeds.operatorFee} /></dd>
-          </div>
+          </div>}
           {!!terms.operatorFeeBps && !roundedToZero && <div>
-            <dt>If the operator cannot receive the fee</dt>
-            <dd>The operator receives zero. The seller receives the <Dollars amount={proceeds.operatorFee} /> fee
-              {proceeds.sellerNetIfForfeited && <> and keeps an estimated <Dollars amount={proceeds.sellerNetIfForfeited} /> in total</>}.</dd>
+            <dt>If the operator cannot be paid</dt>
+            {price.mint
+              ? <dd>The operator gets a USDC credit. The seller&apos;s share stays the same.</dd>
+              : <dd>Its share goes to the seller{proceeds.sellerNetIfForfeited && <>, who then keeps about <Dollars amount={proceeds.sellerNetIfForfeited} /></>}.</dd>}
           </div>}
           <div>
             <dt>Estimated marketplace fee</dt>
@@ -129,12 +136,15 @@ export function FundingFigures({ quote }: { quote: EarnFundingQuote }) {
       ...(details.alreadyStaked ? [["Stake already locked", details.alreadyStaked] as const] : []),
       ["Additional stake locked until eligible retirement", details.lockedStake],
       ["Claim deposits at risk while working", details.claimDeposits],
+      ...(details.usdcDeposits ? [["USDC needed for claim deposits", details.usdcDeposits] as const] : []),
+      ...(details.usdcAvailable ? [["USDC with the agent", details.usdcAvailable] as const] : []),
+      ...(details.usdcAccountRent ? [["Rent held in the agent's USDC account", details.usdcAccountRent] as const] : []),
       ["Refundable claim and submission rent", details.refundableClaimRent],
       ["Registration rent retained on retirement", details.registrationRent],
       ["Listing rent consumed", details.listingRent],
       ["Safety check rent consumed", details.moderationRent],
       ["First claim record rent", details.firstClaimRecordRent],
-      ["Setup transaction fees", details.setupFees],
+      ["Setup fees", details.setupFees],
       ["Additional funds reserved for fees and jobs", details.feeReserve],
     ] as const : [
     ["Registration and deposit", quote.registration],
@@ -154,9 +164,15 @@ export function FundingFigures({ quote }: { quote: EarnFundingQuote }) {
   // then every figure, exact, behind Details.
   const total = centsOf(quote.totalFromMain);
   const lines = sellerLines(quote);
+  const tokenSetup = usdcSellerFigures(quote);
   const terms = quote.serviceAdmission !== undefined || quote.capacity !== undefined;
   return (
     <>
+    {details?.usdcDeposits && <p>
+      Claim deposits need {receiptAmount(details.usdcDeposits)}. The agent has {details.usdcAvailable ? receiptAmount(details.usdcAvailable) : "an unverified balance"}.
+      {details.usdcAvailable && BigInt(details.usdcAvailable.lamports) < BigInt(details.usdcDeposits.lamports) &&
+        " Add USDC to the agent before it takes jobs."} Keep a little SOL for fees and rent.
+    </p>}
     {terms && <dl className="market-costs market-seller-details">
       {quote.serviceAdmission && <>
         <div><dt>Serve hires for this listing</dt><dd>Verified hires. Open tasks follow your separate work choice.</dd></div>
@@ -166,12 +182,18 @@ export function FundingFigures({ quote }: { quote: EarnFundingQuote }) {
         <div><dt>What the service can do</dt><dd>{capabilityWords(quote.serviceAdmission.capabilities)}</dd></div>
       </>}
       {quote.capacity && <div>
-        <dt>Open hires now</dt>
-        <dd>{quote.capacity.open}. Proposed limit {quote.capacity.proposed}.
+        <dt>Jobs under way</dt>
+        <dd>{quote.capacity.open}, at most {quote.capacity.proposed} at a time.
           {quote.capacity.pausing && " New hires pause during the change. Buyers can hire again when fewer than the new limit are open."}</dd>
       </div>}
     </dl>}
-    {total !== null && <p className="chat-market-total">{total > 0 ? `Moves ${centsText(total)} from your main balance` : "Moves nothing from your main balance"}</p>}
+    {tokenSetup ? (
+      <dl className="market-costs" data-market-exact-amount="">
+        {tokenSetup.lines.slice(2).map(row => <div key={row.label}><dt>{row.label}</dt><dd>{row.amount}</dd></div>)}
+        {tokenSetup.accountRent && <div><dt>{tokenSetup.accountRent.label}</dt><dd>{tokenSetup.accountRent.amount}</dd></div>}
+        <div className="strong"><dt>From your main balance</dt><dd>{tokenSetup.moves}</dd></div>
+      </dl>
+    ) : total !== null && <p className="chat-market-total">{total > 0 ? `Moves ${centsText(total)} from your main balance` : "Moves nothing from your main balance"}</p>}
     {lines.length > 0 && (
       <dl className="market-costs chat-market-lines">
         {lines.map((entry) => <div key={entry.label}><dt>{entry.label}</dt><dd>{entry.amount}</dd></div>)}
@@ -203,8 +225,12 @@ export function useSellerReview(agentId: string, run: (work: () => Promise<unkno
   const sending = useRef(false);
   async function read(action: SellerAction, completed?: () => void) {
     const quote = await marketCall("earn.quote", { agentId, ...action });
-    if (!quote.confirmAction || quote.agentId !== agentId || ("offer" in action && !quote.offerPrice))
-      throw new Error("Market could not confirm these terms. Check for a wallet update and try again.");
+    const price = "offer" in action ? action.offer.price : null;
+    const tokenMismatch = price && ("mint" in price ?
+      quote.offerPrice?.mint !== price.mint || quote.offerPrice.decimals !== price.decimals || quote.offerPrice.units !== price.units :
+      quote.offerPrice?.mint != null);
+    if (!quote.confirmAction || quote.agentId !== agentId || tokenMismatch || ("offer" in action && !quote.offerPrice))
+      throw new Error("Market could not confirm these terms. Check for an AgenC update and try again.");
     setReview({ action, quote, completed });
   }
   const start: ReviewSeller = (action, completed) => {
@@ -238,7 +264,7 @@ export function useSellerReview(agentId: string, run: (work: () => Promise<unkno
             agentId,
             offerId: action.offerId,
             fundingQuoteId,
-            offer: { ...action.offer, price: { lamports: quote.offerPrice!.lamports } },
+            offer: { ...action.offer, price: quote.offerPrice?.mint ? {mint:quote.offerPrice.mint, decimals:6, units:quote.offerPrice.units!} : { lamports: quote.offerPrice!.lamports } },
           });
         } else {
           await setEarning(agentId, true, action.minPayCents, fundingQuoteId);
@@ -300,13 +326,14 @@ export function SellerReviewCard({
         {title} for {agentName}
       </h4>
       {"offer" in action ? (
-        <><p>{action.offer.summary}</p>{action.offer.enableEarns && <p>Serve verified hires for this listing. Existing open-job choices still apply.</p>}</>
+        <><p>{action.offer.summary}</p>{action.offer.enableEarns && <p>From now on your agent does what people order from this service. For open jobs nothing changes.</p>}</>
       ) : (
-        <p>Minimum pay per job {formatUsd(action.minPayCents)}.</p>
+        <p>{minimumPayText(action.minPayCents)}</p>
       )}
       {quote.sellerTerms && quote.offerPrice && (
         <SellerDetails terms={quote.sellerTerms} price={quote.sellerFunding?.price ?? quote.offerPrice} proceeds={quote.proceeds} />
       )}
+      {quote.offerPrice?.mint && !quote.sellerFunding?.usdcDeposits && <p>Keep a little SOL with the agent for fees and rent. Send USDC to the agent for claim deposits.</p>}
       <FundingFigures quote={quote} />
       {quote.requiresApproval && <p>This transfer exceeds the agent's remaining daily allowance.</p>}
       {short && (

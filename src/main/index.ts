@@ -1,7 +1,9 @@
 // Capture the launch and report an update before loading Desktop services.
 import { LAUNCH_SNAPSHOT } from "./launchSnapshot.js";
+// Then what only Market may read, before anything can start a program.
+import "./marketRpcVariable.js";
 import { macLock } from "./macEarlyLock.js";
-import { redactForLog } from "./logRedaction.js";
+import { guardConsole, redactForLog } from "./logRedaction.js";
 import { resolvePrivateCoreRuntime } from "./privateCoreRuntime.js";
 import { plainUserAgent } from "./plainUserAgent.js";
 import { nativeMarketConfig, closeNativeMarketSessions } from "./outsideAgents/nativeMarket.js";
@@ -25,18 +27,20 @@ import {
   app,
   dialog,
   ipcMain,
-  net,
   nativeTheme,
   powerMonitor,
   protocol,
   screen,
+  session,
   shell,
 } from "electron";
 
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { mediaFileResponse, mediaPathFromUrl } from "./mediaProtocol.js";
-import { DaemonBridge, spawnPathEnv } from "./daemon.js";
+import { MEDIA_SCHEME, mediaHandler } from "./mediaProtocol.js";
+import { mediaFiles } from "./mediaFiles.js";
+import { keepPageToItsFolder } from "./shellFiles.js";
+import { DaemonBridge } from "./daemon.js";
 import { registerIpc } from "./ipc.js";
 import { registerLegalNoticesIpc } from "./legalNotices.js";
 import { clearPreviousHolds } from "./market/updateHandover.js";
@@ -51,19 +55,20 @@ import { UPDATE_SHUTDOWN_DEADLINE_MS } from "./runtimeShutdown.js";
 import { TerminalHost, registerTerminalIpc } from "./terminal.js";
 import { registerLocalModelsIpc } from "./localModelsIpc.js";
 import { createMarketHost } from "./market/marketBoot.js";
-import { shellDocumentUrl, trustedShellSender } from "./trustedSender.js";
-import { registerMarketIpc } from "./market/marketIpc.js";
+import { guardShellRequests, shellDocumentUrl, trustedShellSender } from "./trustedSender.js";
+import { registerMarketIpc, reviewWarningsEnabled } from "./market/marketIpc.js";
 import { CustomAgents } from "./outsideAgents/customAgents.js";
 import { outsideAgentsEnabled, registerOutsideAgentsIpc } from "./outsideAgents/outsideAgentsIpc.js";
-import { createMarketConnections, createOutsideAgentLauncher, createOutsideChatHost, createPickSignIn } from "./outsideAgents/outsideAgentsBoot.js";
+import { createMarketConnections, createOutsideAgentLauncher, createOutsideChatHost, createPickSignIn, detectAgent } from "./outsideAgents/outsideAgentsBoot.js";
 import { registerMarketConnectIpc } from "./outsideAgents/connect/connectIpc.js";
-import { detectHarness } from "./outsideAgents/harnesses.js";
 import { makePrivateChatFolder, privateChatsRoot } from "./outsideAgents/privateChats.js";
+import { projectSettingsQuestion } from "./outsideAgents/projectSettings.js";
+import { worktreeSetupQuestion } from "./worktreeSetup.js";
 import { marketSecretExists } from "./market/marketSecrets.js";
 import { readMarketNetwork } from "./market/marketHost.js";
 import { createDelegationHost, delegationEnabled } from "./delegation/delegationBoot.js";
 import { MARKET_EARNING_CHANNEL, MARKET_EVENT_CHANNEL, MARKET_OPEN_CHANNEL, MARKET_STATE_CHANNEL } from "../shared/market.js";
-import { createMarketNotifier, electronMarketNoticePort } from "./market/marketNotices.js";
+import { createMarketNotifier, electronMarketNoticePort, marketNoticeTarget } from "./market/marketNotices.js";
 import { createRoomResultWatch } from "./market/roomResultReady.js";
 import { chatCards } from "./market/chatCards.js";
 import { workAnswers } from "./market/workAnswers.js";
@@ -77,12 +82,13 @@ import {
   buildApplicationMenuTemplate,
   type MenuShortcuts,
 } from "./app-menu.js";
-import { windowChromeOptions } from "./windowChrome.js";
+import { showWhenReady, watchWindowVisibility, windowChromeOptions } from "./windowChrome.js";
 import { resolvePluginLogo } from "./pluginLogos.js";
 import { resolvePackagedAgencHome } from "./privateCoreRuntime.js";
 import { synchronizeDockIcon } from "./dockIcon.js";
 import { configureSystemHostResolver } from "./hostResolver.js";
 import { configureNetworkPrivacyBeforeReady } from "./networkPrivacy.js";
+import { hostedMarketLaunch, prepareHostedMarket } from "./hostedMarketLaunch.js";
 import { startDesktopRuntime } from "./runtimeStartup.js";
 import {
   FIRST_RUN_BACKGROUND_COLOR,
@@ -102,45 +108,14 @@ import {
 import darkAppIcon from "../../build/icon.png?asset";
 import lightAppIcon from "../../build/icon-light.png?asset";
 
+guardConsole();
 configureNetworkPrivacyBeforeReady(app, process.platform);
+const startInMarket = prepareHostedMarket(app.commandLine, process.platform, process.argv, process.env);
 
-/**
- * Local media in the chat (grok Imagine images, voice notes, videos).
- * The renderer runs on http://localhost in dev, so file:// is blocked;
- * this scheme serves whitelisted media extensions from absolute paths.
- * Must be registered before app ready.
- */
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: "agenc-media",
-    privileges: { stream: true, supportFetchAPI: true, bypassCSP: true },
-  },
-]);
-
-function registerMediaProtocol(): void {
-  protocol.handle("agenc-media", (request) => {
-    // A `?take=N` suffix is the renderer re-requesting a file that was
-    // still being written; it must not reach the extension check.
-    const filePath = mediaPathFromUrl(request.url);
-    // Plugin artwork never travels as a raw path: only opaque ids that
-    // were registered after Core vouched for the file resolve, and they
-    // resolve to that exact file — traversal, symlink escapes and
-    // unregistered ids all died at registration.
-    if (request.url.startsWith("agenc-media://plugin-logo/")) {
-      const resolved = resolvePluginLogo(
-        decodeURIComponent(request.url.slice("agenc-media://plugin-logo/".length).split("?")[0] ?? ""),
-      );
-      if (resolved === undefined) {
-        return new Response("unknown plugin logo", { status: 403 });
-      }
-      return net.fetch(pathToFileURL(resolved).toString());
-    }
-    if (filePath === null) {
-      return new Response("unsupported media path", { status: 403 });
-    }
-    return mediaFileResponse(request, url => net.fetch(url));
-  });
-}
+// Local media in the chat (grok Imagine images, voice notes, videos). Must be registered before app ready.
+protocol.registerSchemesAsPrivileged([MEDIA_SCHEME]);
+/** Only the app's own window gets this, through its preload, and the media scheme answers nothing without it. */
+const mediaKey = randomBytes(24).toString("hex");
 
 process.env.DNT_ELECTRON_DISABLE_SECURITY_WARNINGS = "1";
 
@@ -158,6 +133,7 @@ if (process.platform === "linux") {
 app.userAgentFallback = plainUserAgent();
 
 const desktopUserDataPath = app.getPath("userData");
+for (const folder of ["attachments", "recordings", "chat-pictures"]) mediaFiles.addAppFolder(join(desktopUserDataPath, folder));
 const packagedAgencHome = resolvePackagedAgencHome({
   isPackaged: app.isPackaged,
   userDataPath: desktopUserDataPath,
@@ -185,13 +161,20 @@ browserMcp.setAuthorityProof((config, nonce) => desktopAuthority.signLive(config
 let mainWindow: BrowserWindow | null = null;
 const shellUrl = shellDocumentUrl(app.isPackaged, join(__dirname, "../renderer/index.html"), process.env.ELECTRON_RENDERER_URL);
 const trustedMainWindow = trustedShellSender(() => mainWindow, shellUrl);
+// Before any handler is registered: every one of them, here and in the files below, answers the shell document only.
+guardShellRequests(ipcMain, () => mainWindow, shellUrl);
 // The wallet runs as its own process; this holds the only owner connection.
 const sendToMainWindow = (channel: string, payload: unknown): void => {
   if (mainWindow !== null && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 };
+// The wallet announces a quote before its chat is known. A reused quote can
+// also move to another chat without a new wallet event. Refresh the UI only.
+chatCards.onNoted = approvalId => {
+  sendToMainWindow(MARKET_EVENT_CHANNEL, { type: "approval", approvalId });
+};
 // A held job's room result that is ready asks for its Submit card by itself (roomResultReady.ts).
 const roomResults = createRoomResultWatch({
-  call: (method, params) => marketHost.call(method as Parameters<typeof marketHost.call>[0], params),
+  call: (method, params) => marketHost.call(method as Parameters<typeof marketHost.call>[0], { ...params, workWatch: true }),
   cards: chatCards,
   answers: workAnswers,
 });
@@ -205,6 +188,7 @@ const marketHost = createMarketHost({
     sendToMainWindow(MARKET_STATE_CHANNEL, state);
     if (state.status==="ready") void notifyMarket?.catchUp();
   },
+  onPanelRead: state => sendToMainWindow(MARKET_STATE_CHANNEL, state),
   onEarning: state => sendToMainWindow(MARKET_EARNING_CHANNEL, state),
   // A chat's setup card runs its steps in Settings > Market, in the rows the person uses by hand.
   showMarketSettings: () => sendToMainWindow("agenc:openSettings", "market"),
@@ -340,9 +324,7 @@ async function createWindowOnce(): Promise<void> {
     webPreferences: {
       preload: join(__dirname, "../preload/index.cjs"),
       // Timeline basics stay off unless the app was started with the switch.
-      ...(process.env.AGENC_DESKTOP_TIMELINE === "1"
-        ? { additionalArguments: ["--agenc-desktop-timeline"] }
-        : {}),
+      additionalArguments: [`--agenc-media-key=${mediaKey}`, ...(process.env.AGENC_DESKTOP_TIMELINE === "1" ? ["--agenc-desktop-timeline"] : [])],
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -352,6 +334,10 @@ async function createWindowOnce(): Promise<void> {
     },
   });
   mainWindow = createdWindow;
+  noticeTarget.reset();
+  createdWindow.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+    if (mainWindow === createdWindow && mainFrame && !inPlace) noticeTarget.reset();
+  });
 
   // Same explicit lifecycle on macOS, Linux and Windows. Minimize keeps the
   // existing app/daemon alive; this never installs a hidden background service.
@@ -379,32 +365,15 @@ async function createWindowOnce(): Promise<void> {
     }).finally(() => { closingRemoteDecision = false; });
   });
 
-  // A hosted view can emit ready-to-show again after the user hides the window.
-  createdWindow.once("ready-to-show", () => {
-    if (!createdWindow.isDestroyed()) createdWindow.show();
-  });
+  showWhenReady(createdWindow);
 
   // Chromium reports the unthrottled document as visible. Publish the native
   // state for UI effects that only run on screen, including voice capture.
-  let windowVisible = false;
-  const publishVisibility = (visible: boolean): void => {
-    windowVisible = visible;
+  watchWindowVisibility(createdWindow, process.platform, (visible) => {
     if (createdWindow.isDestroyed() || createdWindow.webContents.isDestroyed()) return;
     browserPane.setWindowVisible(visible);
     createdWindow.webContents.send("agenc:windowVisibilityChanged", visible);
-  };
-  createdWindow.on("show", () => publishVisibility(true));
-  createdWindow.on("hide", () => publishVisibility(false));
-  createdWindow.on("minimize", () => publishVisibility(false));
-  // On macOS, show and hide already come from the native occlusion callback.
-  if (process.platform !== "darwin") {
-    const publishRestored = (): void => publishVisibility(
-      createdWindow.isVisible() && !createdWindow.isMinimized(),
-    );
-    createdWindow.on("restore", publishRestored);
-    createdWindow.on("maximize", publishRestored);
-  }
-  createdWindow.webContents.on("dom-ready", () => publishVisibility(windowVisible));
+  });
 
   // macOS removes its traffic-light controls while a window is fullscreen.
   // The renderer uses this state to reclaim that titlebar space for the
@@ -486,6 +455,17 @@ async function createWindowOnce(): Promise<void> {
   void createdWindow.loadURL(shellUrl);
 }
 
+const noticeTarget = marketNoticeTarget(async () => {
+  await createWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    noticeTarget.reset();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}, job => mainWindow?.webContents.send(MARKET_OPEN_CHANNEL, job));
+
 function createWindow(): Promise<void> {
   if (mainWindow !== null && !mainWindow.isDestroyed()) {
     return Promise.resolve();
@@ -526,8 +506,13 @@ if (!gotLock) {
   catch { console.warn("market: could not clear an earlier update hold"); }
   // Launching the app again surfaces the existing window (or recreates
   // it if it somehow got lost) instead of a silent no-op.
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv) => {
     stayOpenAfterAll();
+    // The running process keeps its original keyring and profile.
+    if (hostedMarketLaunch(process.platform, argv) && !app.commandLine.hasSwitch("use-mock-keychain")) {
+      void noticeTarget.open().catch(() => console.warn("Could not open Market in the running app"));
+      return;
+    }
     if (mainWindow === null || mainWindow.isDestroyed()) {
       void createWindow();
       return;
@@ -539,7 +524,8 @@ if (!gotLock) {
 
   void app.whenReady().then(() => {
     configureSystemHostResolver(app, process.platform);
-    registerMediaProtocol();
+    keepPageToItsFolder(session.defaultSession, shellUrl);
+    protocol.handle(MEDIA_SCHEME.scheme, mediaHandler(mediaKey, mediaFiles, resolvePluginLogo));
     // BrowserWindow's `icon` is ignored on macOS. Keep the running Dock icon
     // legible in both native appearances and cover electron-vite development,
     // where no application bundle exists to provide an icon.
@@ -600,7 +586,11 @@ if (!gotLock) {
       if (window === null || window.isDestroyed()) return;
       expandWindowAfterFirstRun(window, screen.getDisplayMatching(window.getBounds()).workArea);
     });
-    registerIpc(bridge, browserPane, updateWorkGate, trustedMainWindow, outsideChats, () => terminalHost.openFolders());
+    registerIpc(bridge, browserPane, updateWorkGate, trustedMainWindow, outsideChats, () => terminalHost.openFolders(), async (question, signal) => {
+      if (mainWindow === null || mainWindow.isDestroyed()) return null;
+      const { response } = await dialog.showMessageBox(mainWindow, { type: "question", noLink: true, signal, ...worktreeSetupQuestion(question) });
+      return response === 0;
+    });
     registerLegalNoticesIpc(trustedMainWindow);
     // Handing work to another agent as a Market job (AGENC_DESKTOP_TIMELINE=1 only; nothing exists with it off).
     if (delegationEnabled() && process.platform !== "win32") {
@@ -639,9 +629,13 @@ if (!gotLock) {
     });
     // The shell document owns local-model tools and the Market wallet.
     registerLocalModelsIpc(trustedMainWindow);
-    peerNetworkChanged = registerMarketIpc(marketHost, trustedMainWindow);
+    peerNetworkChanged = registerMarketIpc(marketHost, trustedMainWindow, () => {
+      if (marketHost.state.status === "ready") void notifyMarket?.catchUp();
+    });
     marketHost.onWalletReplaced=()=>marketConnections?.walletReplaced("mainnet");
+    marketHost.onKeysOpened = () => bridge.invalidateCliReads();
     registerMarketConnectIpc(marketConnections, trustedMainWindow);
+    void marketConnections?.renewEntries();
     registerOutsideAgentsIpc({
       launcher: outsideAgents,
       customAgents,
@@ -650,13 +644,23 @@ if (!gotLock) {
       ...(process.env.AGENC_DESKTOP_TIMELINE === "1" ? { makeWorktree: (cwd, hint, checkPath) => bridge.prepareOutsideWorktree(cwd, hint, checkPath) } : {}),
       // A chat with no project: a private empty folder of its own, beside Desktop's folder (privateChats.ts).
       privateFolder: (chat, check) => makePrivateChatFolder(privateChatsRoot(desktopUserDataPath), chat, { check }),
-      detect: id => detectHarness(id, spawnPathEnv()),
+      detect: detectAgent,
+      askProjectSettings: async (windowId, project) => {
+        const window = BrowserWindow.fromId(windowId);
+        if (window === null || window.isDestroyed()) return "cancel";
+        const { response } = await dialog.showMessageBox(window, { type: "question", noLink: true, ...projectSettingsQuestion(project) });
+        return (["use", "without", "cancel"] as const)[response] ?? "cancel";
+      },
       trustedWindow: event => mainWindow && trustedMainWindow(event) ? mainWindow.id : null,
     });
     // A delivery, a hire waiting for a yes and pay that came in are announced
     // even with the window in the background. Clicking one opens Market.
+    ipcMain.handle("agenc:market:openReady", event => {
+      if (trustedMainWindow(event)) noticeTarget.subscribed();
+    });
     notifyMarket = createMarketNotifier({
       port: electronMarketNoticePort(),
+      reviewWarnings: reviewWarningsEnabled,
       call: (method, params) => marketHost.call(method, params),
       offerAsks: () => marketHost.offers.asks(),
       offerOutcome: id => marketHost.offers.notice(id),
@@ -667,13 +671,8 @@ if (!gotLock) {
         return (response.result as {actions:import("./../vendor/agenc-wallet/business.js").JobAction[]}).actions;
       },
       openMarket: job => {
-        // Opening the app from a notice keeps it open, even while its quit waited for a paid job.
         stayOpenAfterAll();
-        if (mainWindow === null || mainWindow.isDestroyed()) return;
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-        mainWindow.webContents.send(MARKET_OPEN_CHANNEL,job);
+        void noticeTarget.open(job).catch(() => console.warn("Could not open Market from a notification"));
       },
       appFocused: () => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.isFocused(),
       historyFile: join(desktopUserDataPath, "wallet", "notices.json"),
@@ -691,7 +690,11 @@ if (!gotLock) {
         kind === "pane" ? "agenc:terminalOpen" : "agenc:terminalNewTab",
       );
     });
-    void createWindow();
+    if (startInMarket) {
+      void noticeTarget.open().catch(() => console.warn("Could not open Market at startup"));
+    } else {
+      void createWindow();
+    }
     // The agent reaches the browser pane through a loopback MCP server;
     // publish its registration before Core reads config for the first session.
     // Browser MCP remains optional: failure is reported and daemon startup

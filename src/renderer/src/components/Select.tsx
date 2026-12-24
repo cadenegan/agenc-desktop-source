@@ -52,6 +52,8 @@ function layerStyle(place: SelectMenuPlacement & { readonly originLeft: number; 
 export interface SelectOption {
   readonly value: string;
   readonly label: string;
+  /** Listed, but it cannot be picked. */
+  readonly disabled?: boolean;
 }
 
 const ORIGIN_STYLE: CSSProperties = { position: "fixed", top: 0, left: 0, width: 0, height: 0, visibility: "hidden", pointerEvents: "none" };
@@ -87,6 +89,11 @@ export function Select({
   const [place, setPlace] = useState<(SelectMenuPlacement & { readonly originLeft: number; readonly originTop: number }) | null>(null);
   const menuId = useId();
   const current = options.find((option) => option.value === value);
+  const [active, setActive] = useState<string | null>(null);
+  const tabStop = active ?? current?.value ?? options[0]?.value;
+  /** The entries that can be picked, in the order of `options`. */
+  const pickable = (): HTMLButtonElement[] => Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])
+    .filter((_, index) => options[index]?.disabled !== true);
   // Placed before the first paint, and again whenever the window resizes or a box around the trigger scrolls.
   useLayoutEffect(() => {
     if (!open) {
@@ -134,9 +141,9 @@ export function Select({
   }, [open]);
   useEffect(() => {
     if (open) {
-      const root = rootRef.current;
-      (root?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]') ?? root?.querySelector<HTMLButtonElement>('[role="option"]'))?.focus();
-    }
+      const entries = pickable();
+      (entries.find(entry => entry.getAttribute("aria-selected") === "true") ?? entries[0])?.focus();
+    } else setActive(null);
   }, [open]);
 
   useEffect(() => {
@@ -154,6 +161,12 @@ export function Select({
     return () => window.removeEventListener("mousedown", onPointerDown);
   }, [open]);
 
+  const choose = (option: SelectOption): void => {
+    if (disabled || option.disabled === true) return;
+    onChange(option.value);
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (look && open && leaveMenu(event, rootRef.current?.querySelector(".select-trigger") ?? null, () => setOpen(false))) return;
     if (event.key === "Escape" && open) {
@@ -164,10 +177,12 @@ export function Select({
     event.preventDefault();
     if (disabled) return;
     if (!open) { setOpen(true); return; }
-    const buttons = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []);
+    const buttons = pickable();
     const currentIndex = buttons.findIndex(button => button === document.activeElement);
     const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
       : (currentIndex + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+    const option = options.filter((each) => each.disabled !== true)[next];
+    if (option) setActive(option.value);
     buttons[next]?.focus();
   };
 
@@ -179,6 +194,7 @@ export function Select({
         ref={triggerRef}
         type="button"
         className="select-trigger"
+        role="combobox"
         disabled={disabled}
         aria-haspopup="listbox"
         aria-label={ariaLabel}
@@ -195,24 +211,30 @@ export function Select({
       </button>
       {open && <span ref={originRef} aria-hidden="true" style={ORIGIN_STYLE} />}
       {open && (
-        <div className="select-menu" id={menuId} role="listbox" aria-label={ariaLabel} ref={menuRef}
+        <div className="select-menu" id={menuId} role="listbox" aria-label={ariaLabel}
+          aria-labelledby={ariaLabel ? undefined : `${menuId}-value`} ref={menuRef}
           {...(place !== null ? { style: layerStyle(place), "data-side": place.up ? "top" : "bottom" } : {})}>
           {options.map((option) => (
             <button
               type="button"
               key={option.value}
               role="option"
-              tabIndex={look ? -1 : undefined}
+              disabled={option.disabled}
+              aria-label={option.label}
+              tabIndex={look ? (tabStop === option.value ? 0 : -1) : undefined}
+              onFocus={() => setActive(option.value)}
               aria-selected={option.value === value}
               className={`select-option ${option.value === value ? "selected" : ""}`}
-              onClick={() => {
-                onChange(option.value);
-                setOpen(false);
-                rootRef.current?.querySelector<HTMLButtonElement>(".select-trigger")?.focus();
+              onKeyDown={event => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                event.stopPropagation();
+                choose(option);
               }}
+              onClick={() => choose(option)}
             >
               <span className="select-option-label">{option.label}</span>
-              {option.value === value && <span className="select-check">✓</span>}
+              {option.value === value && <span className="select-check" aria-hidden="true">✓</span>}
             </button>
           ))}
         </div>

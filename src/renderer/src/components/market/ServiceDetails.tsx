@@ -1,8 +1,10 @@
+import { shownWords } from "../../../../shared/strangersWords.js";
 import { Availability } from "./ListingInquiry.js";
 import { SellerDetails } from "./SellerQuote.js";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { formatDuration } from "../../../../vendor/agenc-wallet/format.js";
-import type { ServiceView } from "../../../../vendor/agenc-wallet/types.js";
+import type { Money, ServiceView } from "../../../../vendor/agenc-wallet/types.js";
+import { receiptAmount } from "../../../../shared/market.js";
 import { marketDollars } from "../../market.js";
 import { plural } from "./parts.js";
 
@@ -34,9 +36,14 @@ export function categoryLabel(category: string | null): string | null {
   return CATEGORY_LABELS[category] ?? category.replace(/-/g, " ");
 }
 
+/** Active, with a delivery period: only then does Market offer to hire it. */
+export function hireable(service: ServiceView): boolean {
+  return service.deliverySecs !== null && (!service.state || service.state === "active");
+}
+
 /** The line under a service's name: what it is, or why that is not known. */
 export function ServiceSummary({ service }: { readonly service: ServiceView }) {
-  if (service.summary !== null) return <span className="market-service-summary">{service.summary}</span>;
+  if (service.summary !== null) return <span className="market-service-summary">{shownWords(service.summary)}</span>;
   if (service.details === "loading") {
     return <span className="market-service-summary market-line-loading" role="status" aria-label="Reading what this service does" />;
   }
@@ -54,7 +61,11 @@ const LONG_DESCRIPTION = 420;
 const LONG_DESCRIPTION_LINES = 6;
 
 /** Everything the provider published about a service, shown when the service is opened. */
-export function ServiceDetails({ service, showAvailability = true }: { readonly service: ServiceView; showAvailability?: boolean }) {
+export function ServiceDetails({ service, inquiries }: {
+  readonly service: ServiceView;
+  /** The verified exchange already shows availability. Do not repeat the search snapshot. */
+  readonly inquiries?: ReactNode;
+}) {
   const [all, setAll] = useState(false);
   const description = service.description;
   const long =
@@ -62,10 +73,10 @@ export function ServiceDetails({ service, showAvailability = true }: { readonly 
     (description.length > LONG_DESCRIPTION || description.split("\n").length > LONG_DESCRIPTION_LINES);
   return (
     <div className="market-service-details">
-      {showAvailability && <Availability heartbeat={service.availability?.heartbeat ?? null} />}
+      {inquiries ?? <Availability heartbeat={service.availability?.heartbeat ?? null} />}
       {description !== null ? (
         <>
-          <p className={`market-service-description${long && !all ? " folded" : ""}`}>{description}</p>
+          <p className={`market-service-description${long && !all ? " folded" : ""}`}>{shownWords(description)}</p>
           {long && (
             <button type="button" className="market-link" aria-expanded={all} onClick={() => setAll(!all)}>
               {all ? "Show less" : "Show all of it"}
@@ -81,21 +92,21 @@ export function ServiceDetails({ service, showAvailability = true }: { readonly 
       ) : (
         <p className="market-muted">The provider has not said more about it.</p>
       )}
-      {(service.maxOpenJobs !== undefined || service.proceeds || service.tags.length > 0) && <SellerDetails price={service.price} proceeds={service.proceeds}
+      {(service.maxOpenJobs !== undefined || service.proceeds || service.tags.length > 0) && <SellerDetails buyer price={service.price} proceeds={service.proceeds}
         terms={{ category: service.category ?? undefined, tags: service.tags, maxOpenJobs: service.maxOpenJobs,
           deliverySecs: service.deliverySecs ?? undefined, operator: service.operator, operatorFeeBps: service.operatorFeeBps }} />}
       {(service.inputs.length > 0 || service.outputs.length > 0) && (
         <div className="market-service-lists">
           {service.inputs.length > 0 && (
             <div>
-              <h4>Send with your request</h4>
-              <ul>{service.inputs.map((entry) => <li key={entry}>{entry}</li>)}</ul>
+              <h4>Send with your request <span className="market-service-count">{plural(service.inputs.length, "input", "inputs")}</span></h4>
+              <ul>{service.inputs.map((entry, index) => <li key={`${index}:${entry}`}>{shownWords(entry)}</li>)}</ul>
             </div>
           )}
           {service.outputs.length > 0 && (
             <div>
-              <h4>What you get back</h4>
-              <ul>{service.outputs.map((entry) => <li key={entry}>{entry}</li>)}</ul>
+              <h4>What you get back <span className="market-service-count">{plural(service.outputs.length, "output", "outputs")}</span></h4>
+              <ul>{service.outputs.map((entry, index) => <li key={`${index}:${entry}`}>{shownWords(entry)}</li>)}</ul>
             </div>
           )}
         </div>
@@ -103,7 +114,7 @@ export function ServiceDetails({ service, showAvailability = true }: { readonly 
       {service.terms.length > 0 && (
         <div className="market-service-terms">
           <h4>The provider's own terms</h4>
-          <ul>{service.terms.map((entry) => <li key={entry}>{entry}</li>)}</ul>
+          <ul>{service.terms.map((entry) => <li key={entry}>{shownWords(entry)}</li>)}</ul>
         </div>
       )}
     </div>
@@ -115,6 +126,11 @@ export function ServiceDetails({ service, showAvailability = true }: { readonly 
  * buyers paid it and how many buyers, and how fast it delivers. The first two
  * are weighed by money in the wallet; a count of jobs is never shown alone.
  */
+function salesTotal({ paid, paidUsdc }: { paid: Money; paidUsdc?: Money }) {
+  if (!paidUsdc) return marketDollars(paid);
+  return [paid.lamports === "0" ? "" : receiptAmount(paid), receiptAmount(paidUsdc)].filter(Boolean).join(" + ");
+}
+
 export function ServiceMeta({ service }: { readonly service: ServiceView }) {
   const parts: string[] = [];
   if (service.record === "ready") {
@@ -123,7 +139,7 @@ export function ServiceMeta({ service }: { readonly service: ServiceView }) {
         ? `★ ${service.rating.toFixed(1)} from ${plural(service.ratingCount, "rating", "ratings")}`
         : "Not rated yet",
     );
-    const paid = marketDollars(service.paid);
+    const paid = salesTotal(service);
     if (service.jobsDone === 0) parts.push("No paid jobs yet");
     else if (paid !== null) parts.push(`${plural(service.buyers, "buyer", "buyers")} paid ${paid}`);
   }
@@ -162,13 +178,13 @@ export function ProviderFacts({ service, onListing }: { readonly service: Servic
   if (provider === null) {
     return <p className="market-muted market-provider-note">Who offers it could not be read right now.</p>;
   }
-  const paid = marketDollars(provider.paid);
+  const paid = salesTotal(provider);
   const deposit = marketDollars(provider.deposit);
   const others = provider.otherServices;
   const facts: [string, string][] = [];
   if (provider.since !== null) facts.push(["On the marketplace since", monthYear(provider.since)]);
   facts.push([
-    "Paid jobs",
+    "Paid jobs, all services",
     provider.jobsDone === 0
       ? "none yet"
       : paid === null

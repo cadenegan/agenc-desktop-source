@@ -1,7 +1,8 @@
 import { PROVIDER_WAIT_LIMIT_MS, providerMadeProgress } from "../shared/providerWait.js";
-import { isDesktopMarketAttestation } from "./market/marketToolAttestation.js";
+import { isDesktopMarketAttestation, marketWordsCard } from "./market/marketToolAttestation.js";
+import { WORDS_NOT_SHOWN } from "./market/marketWordsOut.js";
 import { goalCostProjection } from "./goalCost.js";
-import { supportsGoalControls, supportsGoalContinuation } from "../shared/goalControls.js";
+import { supportsGoalControls, supportsGoalContinuation, supportsGoalLightMode } from "../shared/goalControls.js";
 import { supportsCredentialEnvironment } from "../shared/coreCredentialCompatibility.js";
 import { searchPath } from "../shared/commandLaunch.js";
 /**
@@ -19,7 +20,9 @@ import { searchPath } from "../shared/commandLaunch.js";
 import { coreSessionEffort } from "../shared/sessionEffort.js";
 import { coreSessionVerbosity, isSessionVerbosity, supportsModelVerbosity, type SessionVerbosity } from "../shared/responseDetail.js";
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { durableSessionId, findRollout, resumeSourceProof } from "./daemon/sessionFiles.js";
+export { durableSessionId } from "./daemon/sessionFiles.js";
 import { open, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -146,7 +149,7 @@ import { ROUTINE_CONNECTION_CAPABILITIES, RoutineBridge, RoutineRejectedError, p
 import { ConnectionsBridge } from "./daemon/connections.js";
 import { WhisperBridge, type WhisperClient } from "./whisperBridge.js";
 import { watchWhisperModelDownload } from "./whisperDownloadProgress.js";
-import { permissionModeFromCore } from "../shared/sessionPermission.js";
+import { assertCorePermission, permissionModeFromCore } from "../shared/sessionPermission.js";
 import { lightModeRuntimeOptions, newSessionLightModeOptions } from "./sessionLightMode.js";
 import type { OwnerTelegramConfigureParams, TelegramAgentCreateParams, TelegramAgentUpdateParams, TelegramAgentIdParams, TelegramAgentConfirmParams, TelegramAgentCancelParams, TelegramAgentStatus } from "../shared/connections.js";
 import { routineRunIsActive } from "../shared/routines.js";
@@ -221,6 +224,7 @@ import {
   readDaemonInstanceId,
   readDaemonRuntime,
 } from "./daemon/ownership.js";
+import { moveLeftoverCoreRecord } from "./daemon/leftoverRecord.js";
 
 // Consumers (ipc.ts, terminal.ts) import these from the bridge module.
 export { resolveAgencCliCwd, spawnPathEnv } from "./daemon/cli.js";
@@ -486,35 +490,6 @@ export async function rolloutParentRunId(metadata: unknown): Promise<string | nu
  * subscription key, and a returned top-level `sessionId` that matches the
  * substitution we just made.
  */
-/**
- * The durable identity of a conversation.
- *
- * The daemon mints a live-registry id per process (`session_<uuid>`) and files
- * the conversation on disk under a durable thread id (`conv-…`), exposed as
- * the row's `agentId`. The app used the live id as the conversation's
- * identity, so every daemon restart minted a new one for the same
- * conversation: the title, group, pin and order stored against it were lost,
- * rows folded or swapped, and cached ids addressed a dead daemon.
- *
- * Gated on the ephemeral side rather than the durable one: only a row whose
- * own id is a live-registry id can be rewritten. A persisted row already
- * carries its durable id, and a child thread whose `agentId` is its parent
- * must keep its own.
- */
-export function durableSessionId(row: {
-  readonly sessionId: string;
-  readonly agentId?: string;
-}): string {
-  if (!row.sessionId.startsWith("session_")) return row.sessionId;
-  const agentId = row.agentId;
-  return typeof agentId === "string" &&
-    agentId.length > 0 &&
-    agentId !== row.sessionId &&
-    !agentId.startsWith("agent_")
-    ? agentId
-    : row.sessionId;
-}
-
 /** A session.list row that names the chat's folder. */
 function hasListedFolder(row: { readonly cwd?: unknown }): boolean {
   return typeof row.cwd === "string" && row.cwd.length > 0;
@@ -762,6 +737,9 @@ export class DaemonBridge {
     if (!context?.isolated) throw new Error("The chat worktree could not be created.");
     return context.cwd;
   }
+
+  /** The setup of a new worktree while a chat there has to wait for it (gitPanel.ts), or null. */
+  worktreeSetup: (cwd: string) => Promise<void> | null = () => null;
 
   configureGitWorkflow(
     adapter: GitWorkflowSessionAdapter,
@@ -1345,6 +1323,9 @@ export class DaemonBridge {
         // the existing one; only a spawned instance is this app's to stop, so
         // ownership follows the daemon identity, not the branch taken here.
         const agencHome = resolveAgencHome(spawnEnv);
+        if (await moveLeftoverCoreRecord(agencHome, app.getPath?.("userData"))) {
+          console.log("[daemon-bridge] moved the record of an earlier Core aside: another program has its process number now");
+        }
         const instanceBefore = readDaemonInstanceId(agencHome);
         this.#autostart = { agencHome, instanceBefore };
         try {
@@ -1628,6 +1609,7 @@ export class DaemonBridge {
     this.#sessionPermissionModes.clear();
     this.#permissionSwitches.clear();
     this.#sessionEfforts.clear();
+    this.#sessionBills.clear();
     this.#sessionVerbosities.clear();
     this.#sessionLightModes.clear();
     this.#permissionReadVersions.clear();
@@ -2510,25 +2492,7 @@ export class DaemonBridge {
         ),
       ),
     ];
-    let rolloutPath: string | undefined;
-    let resumeId: string | undefined;
-    search: for (const project of await readdir(projectsRoot).catch(() => [])) {
-      for (const candidate of candidates) {
-        const sessionDir = join(projectsRoot, project, "sessions", candidate);
-        const files = await readdir(sessionDir).catch(() => []);
-        const rollouts = files
-          .filter(
-            (file) => file.startsWith("rollout-") && file.endsWith(".jsonl"),
-          )
-          .sort();
-        const newest = rollouts.at(-1);
-        if (newest !== undefined) {
-          rolloutPath = join(sessionDir, newest);
-          resumeId = candidate;
-          break search;
-        }
-      }
-    }
+    const { rolloutPath, resumeId } = await findRollout(projectsRoot, candidates);
     if (rolloutPath === undefined || resumeId === undefined) {
       throw new Error(
         `session ${sessionId} has no canonical rollout to resume from`,
@@ -2548,14 +2512,7 @@ export class DaemonBridge {
     }
     const workflowIds = [...new Set([...this.#gitWorkflowIds(sessionId), resumeId])];
     const workflow = await this.#restoreGitWorkflow(workflowIds, cwd);
-    // Core checks this proof against exact (bigint) file ids. NTFS ids pass
-    // 2^53, where a plain number rounds, and Core refused the reopen of any
-    // Windows chat whose rollout or folder had such an id.
-    const [rolloutStat, cwdStat, rolloutBytes] = await Promise.all([
-      stat(rolloutPath, { bigint: true }),
-      stat(cwd, { bigint: true }),
-      readFile(rolloutPath),
-    ]);
+    const proof = await resumeSourceProof(rolloutPath, cwd);
     const storedKeyNames = listProviderKeys();
     const storedKeys = decryptProviderKeys();
     const envOverrides: Record<string, string> = {
@@ -2582,14 +2539,7 @@ export class DaemonBridge {
         cwd,
         resumeSessionId: resumeId,
         resumeRolloutPath: rolloutPath,
-        resumeSourceProof: {
-          dev: rolloutStat.dev.toString(10),
-          ino: rolloutStat.ino.toString(10),
-          size: rolloutStat.size.toString(10),
-          sha256: createHash("sha256").update(rolloutBytes).digest("hex"),
-          cwdDev: cwdStat.dev.toString(10),
-          cwdIno: cwdStat.ino.toString(10),
-        },
+        resumeSourceProof: proof,
         ...(Object.keys(envOverrides).length > 0 ? { envOverrides } : {}),
         runtimeOptions: {
           simpleMode: false,
@@ -2678,6 +2628,7 @@ export class DaemonBridge {
   }
 
   async #createSession(options: CreateSessionOptions): Promise<SessionInfo> {
+    assertCorePermission(options.permissionMode, process.platform);
     const client = this.#requireClient();
     const lightOptions = this.#newSessionLightOptions(client, options);
     const continuationId = options.continueGitSessionId;
@@ -2777,6 +2728,7 @@ export class DaemonBridge {
    */
   #newSessionRequest(client: AgencClient, options: CreateSessionOptions, cwd: string,
     lightOptions: { readonly lightMode?: boolean }) {
+    assertCorePermission(options.permissionMode, process.platform);
     const storedKeyNames = listProviderKeys();
     const storedKeys = decryptProviderKeys();
     // Protocol 1.21 preserves the daemon tool PATH with credential-only snapshots.
@@ -2988,6 +2940,13 @@ export class DaemonBridge {
   }
 
   readonly #sessionEfforts = new Map<string, string>();
+  // The live ledger reports the billed estimate. The session snapshot only
+  // carries the peak budget. Match all counters before using them together.
+  readonly #sessionBills = new Map<string, {
+    client: AgencClient; native?: boolean;
+    inputTokens: number; outputTokens: number; totalTokens: number; costUsd?: number; billedEstimateUsd?: number;
+    cacheHitRate?: number;
+  }>();
   readonly #effortReadVersions = new Map<string, number>();
   /** Core's per-session verbosity as last reported; `null` is inherited. */
   readonly #sessionVerbosities = new Map<string, SessionVerbosity>();
@@ -3022,6 +2981,7 @@ export class DaemonBridge {
     this.#permissionReadVersions.set(sessionId, (this.#permissionReadVersions.get(sessionId) ?? 0) + 1);
     this.#sessionPermissionModes.delete(sessionId);
     this.#sessionEfforts.delete(sessionId);
+    this.#sessionBills.delete(sessionId);
     this.#effortReadVersions.set(sessionId, (this.#effortReadVersions.get(sessionId) ?? 0) + 1);
     this.#sessionVerbosities.delete(sessionId);
     this.#verbosityReadVersions.set(sessionId, (this.#verbosityReadVersions.get(sessionId) ?? 0) + 1);
@@ -3601,6 +3561,7 @@ export class DaemonBridge {
       sessionId,
     });
     const usage = snapshot.tokenUsage;
+    const bill = this.#sessionBills.get(sessionId);
     const reasoningEffort = this.#sessionEfforts.get(sessionId) ?? coreSessionEffort(snapshot);
     // The snapshot also carries the cache metrics and the daemon's own
     // context breakdown; both were dropped here, which left the token
@@ -3613,21 +3574,30 @@ export class DaemonBridge {
         contextBreakdown?: UsageInfo["contextBreakdown"];
       }
     ).contextBreakdown;
+    // Current context can change after the calls. Prefer the ledger's own
+    // model identities, falling back to context only for older events.
+    const matched = bill && bill.client === this.#turnClients.get(sessionId) &&
+      (bill.native ?? (breakdown?.provider === "deepseek")) &&
+      bill.inputTokens === usage.inputTokens && bill.outputTokens === usage.outputTokens &&
+      bill.totalTokens === usage.totalTokens ? bill : undefined;
+    const matchedBill = usage.costKnown === true && matched?.costUsd !== undefined &&
+      Math.abs(matched.costUsd - usage.costUsd) < 1e-9 ? matched : undefined;
+    const cacheHitRate = cache?.hitRate ?? matched?.cacheHitRate;
     return {
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
       totalTokens: usage.totalTokens,
       costUsd: usage.costUsd,
+      ...(matchedBill?.native === true ? { deepSeekNative: true } : {}),
+      ...(matchedBill?.billedEstimateUsd !== undefined ? { deepSeekBilledEstimateUsd: matchedBill.billedEstimateUsd } : {}),
       costKnown: usage.costKnown === true,
       ...(usage.costEstimated === true ? { costEstimated: true } : {}),
       ...(planCallsOf(usage) !== undefined ? { planCalls: planCallsOf(usage) } : {}),
       turnCount: snapshot.turnCount,
       ...(breakdown?.provider !== undefined ? { contextProvider: breakdown.provider } : {}),
       ...(breakdown?.model !== undefined ? { contextModel: breakdown.model } : {}),
-      ...(cache?.hitRate !== null && cache?.hitRate !== undefined
-        ? { cacheHitRate: cache.hitRate }
-        : {}),
+      ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
       ...(breakdown !== undefined ? { contextBreakdown: breakdown } : {}),
     };
   }
@@ -3713,6 +3683,7 @@ export class DaemonBridge {
    * it off; everything else lives in the daemon's journal.
    */
   async runStart(request: GoalRunRequest): Promise<{ readonly runId: string }> {
+    assertCorePermission(request.permissionMode, process.platform);
     const client = this.#requireClient();
     if (request.continuation !== undefined && !supportsGoalContinuation(client.negotiatedProtocolVersion, client.serverCapabilities)) {
       throw new Error("Continuing a Goal requires an updated AgenC Core.");
@@ -3725,6 +3696,7 @@ export class DaemonBridge {
         ...providerAuthEnvOverrides(),
       } } : {}),
       goal: request.goal,
+      ...(request.lightMode !== undefined && supportsGoalLightMode(client.serverCapabilities) ? { lightMode: request.lightMode } : {}),
       ...(request.continuation !== undefined ? { continuation: request.continuation } : {}),
       ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
       ...(request.model !== undefined && request.model.length > 0
@@ -4432,6 +4404,8 @@ export class DaemonBridge {
       const personNote = this.#personNotes.get(turn.sessionId);
       let guidance = personNote === undefined ? "" : `${personNote}\n\n`;
       if (process.platform === "win32") {
+        guidance += "Windows shell commands each start in a fresh temporary folder without a network grant. " +
+          "Use the permitted file tools for project files. Do not rely on shell changes persisting.\n\n";
         guidance += "Use Market tools for public jobs, hires and services. To sell a service, use market_offer create. " +
           "If the job room is offline, keep the draft and tell the person its location and how to resume it.\n\n";
       }
@@ -5065,6 +5039,7 @@ export class DaemonBridge {
   async setSessionPermissionMode(
     request: SetSessionPermissionRequest,
   ): Promise<SetSessionModelResult> {
+    assertCorePermission(request.mode, process.platform);
     const client = this.#requireClient();
     const generation = this.#turnClientGeneration;
     const liveId = this.#liveId(request.sessionId);
@@ -5545,6 +5520,28 @@ export class DaemonBridge {
     this.#forwardTimelineSideEvent(sessionId, turn, message);
     const raw = inspectTurnNotification(message);
     const event = promptEventFromNotification(message);
+    if (raw.method === "event.session_event" && raw.eventType === "session_usage" &&
+        this.#turnClients.get(sessionId) === client) {
+      this.#sessionBills.delete(sessionId);
+      const { inputTokens, outputTokens, totalTokens, costUsd, billedEstimateUsd, hasUnknownCost,
+        hasMissingDispatchTime, models, cachedInputTokens, cacheInputTokens, cacheUnreportedCalls } = raw.payload ?? {};
+      if (typeof inputTokens === "number" && typeof outputTokens === "number" && typeof totalTokens === "number" &&
+          [inputTokens, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n >= 0)) {
+        const complete = cacheUnreportedCalls === 0 && cacheInputTokens === inputTokens && inputTokens > 0 &&
+          typeof cachedInputTokens === "number" && Number.isSafeInteger(cachedInputTokens) &&
+          cachedInputTokens >= 0 && cachedInputTokens <= inputTokens;
+        const priced = hasUnknownCost === false && typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0;
+        const billed = priced && hasMissingDispatchTime !== true && typeof billedEstimateUsd === "number" &&
+          billedEstimateUsd >= 0 && billedEstimateUsd <= costUsd;
+        this.#sessionBills.set(sessionId, {
+          client, inputTokens, outputTokens, totalTokens,
+          ...(Array.isArray(models) ? { native: models.length > 0 && models.every(row => row?.provider === "deepseek") } : {}),
+          ...(priced ? { costUsd } : {}),
+          ...(billed ? { billedEstimateUsd } : {}),
+          ...(complete ? { cacheHitRate: cachedInputTokens / inputTokens } : {}),
+        });
+      }
+    }
     if (raw.eventType === "run_runtime_settings_changed" && this.#turnClients.get(sessionId) === client) {
       const effort = coreSessionEffort(raw.payload);
       if (effort !== undefined) this.#publishSessionEffort(sessionId, effort);
@@ -6185,6 +6182,8 @@ export class DaemonBridge {
       permissions: [...request.permissions],
       ...(request.input !== undefined ? { input: request.input } : {}),
       ...(request.reason !== undefined ? { reason: request.reason } : {}),
+      // An agent's words to other people: the person says yes to exactly them (market/marketToolAttestation.ts).
+      ...marketWordsCard(request, this.#desktopTools.attachedServerName(request.sessionId)),
       ...(request.planContent !== undefined
         ? { planContent: request.planContent }
         : {}),
@@ -6258,6 +6257,10 @@ export class DaemonBridge {
     if (entry.payload.kind === "cross_provider_spawn" && decision.behavior === "allow" &&
       (entry.payload.crossProvider === undefined || decision.approvalKind !== "cross_provider_spawn" ||
         (decision.scope !== "once" && decision.scope !== "session"))) return false;
+    // What the card did not offer is not passed on, whatever the window sends, and an agent hears why nothing could allow it.
+    const answer: PermissionDecisionPayload = entry.payload.cannotAllow === true
+      ? { behavior: "deny", reason: WORDS_NOT_SHOWN.reason }
+      : entry.payload.onceOnly === true && decision.behavior === "allow" ? { ...decision, scope: "once" } : decision;
     this.#pendingPermissions.delete(pendingId);
     if (entry.operationId !== undefined) {
       const turn = this.#activeTurns.get(entry.sessionId);
@@ -6266,8 +6269,8 @@ export class DaemonBridge {
         this.#refreshTurnPhase(turn);
       }
     }
-    entry.resolve(decision);
-    this.#push({ kind: "permission-resolved", pendingId, decision });
+    entry.resolve(answer);
+    this.#push({ kind: "permission-resolved", pendingId, decision: answer });
     return true;
   }
 

@@ -1,6 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { bubblewrapCommand, confinementAvailable, outsideAgentEnv, seatbeltCommand } from "./confinement.js";
+import { bubblewrapCommand, checkPlan, confinementAvailable, outsideAgentEnv, seatbeltCommand } from "./confinement.js";
 import { atLeast, parseVersion } from "./connect/agentRegistry.js";
 import type { OutsideAgentLauncherDeps } from "./launcher.js";
 import { antigravityWindows, hermesWindows } from "./chat/planLimits.js";
@@ -19,7 +19,7 @@ export function supportsAgyUsage(version: string | null): boolean {
 }
 
 type LauncherPaths = Pick<OutsideAgentLauncherDeps, "platform" | "detect" | "tmpRoot" | "home" |
-  "walletSocketDir" | "userDataPath" | "extraDenied" | "baseEnv">;
+  "walletSocketDir" | "userDataPath" | "extraDenied" | "baseEnv" | "placeEnv">;
 
 /** Run only the CLI's account command, from a private empty working directory. */
 export async function readCliPlanWindows(deps: LauncherPaths, harness: PlanCommandAgent): Promise<PlanWindow[]> {
@@ -34,16 +34,15 @@ export async function readCliPlanWindows(deps: LauncherPaths, harness: PlanComma
   if (harness === "antigravity" && !supportsAgyUsage(cli.version)) return [];
   const dir = await mkdtemp(join(deps.tmpRoot, "agenc-usage-"));
   try {
-    const plan = { harness, home: deps.home, cwd: dir, configDir: dir, controlSocketDir: dir,
-      walletSocketDir: deps.walletSocketDir, userDataPath: deps.userDataPath, uid: process.getuid?.() ?? 0,
-      ...(deps.extraDenied ? { extraDenied: deps.extraDenied } : {}) };
+    const baseEnv = deps.baseEnv();
+    const plan = checkPlan(deps, harness, dir, baseEnv);
     const args = harness === "hermes" ? ["usage", "--json"] : ["-p", "/usage", "--output-format", "json"];
     const command = { file: cli.path, args };
     const confined = platform === "darwin" ? seatbeltCommand(plan, command, join(dir, "agenc-outside-agent.sb"))
       : bubblewrapCommand(plan, command, { bwrap: wall.tool });
     for (const file of confined.files) await writeFile(join(dir, file.name), file.content, { mode: 0o600 });
     const run = await runPiped(confined.file, confined.args, {
-      cwd: dir, env: outsideAgentEnv(deps.baseEnv(), harness), timeoutMs: 10_000, maxBuffer: 64 * 1024,
+      cwd: dir, env: outsideAgentEnv(baseEnv, harness), timeoutMs: 10_000, maxBuffer: 64 * 1024,
     });
     if (run.code !== 0 || run.timedOut || run.overflow) throw new Error("The agent's usage command did not answer.");
     const data: unknown = JSON.parse(run.stdout);

@@ -4,11 +4,12 @@ import { isSelectableAuthProvider } from "../../../shared/providerAuth.js";
 import type { ProviderStatusEntry } from "../../../shared/types.js";
 import { CHOOSE_MODEL_LINE, LOCAL_MODEL_PROVIDERS, type ModelInventory } from "../modelChoice.js";
 import { PROVIDER_CATALOG, type ProviderMeta } from "../providerCatalog.js";
-import { settingsCache, startGrokOauthLogin, subscribeGrokOauthProgress } from "../settingsData.js";
+import { cleanIpcError, settingsCache, startGrokOauthLogin, subscribeGrokOauthProgress } from "../settingsData.js";
 import { ensureZeroDataRetentionDefault } from "../zeroDataRetentionDefault.js";
 import { AgentMark, CustomAgentGlyph, type ChatAgent } from "./AgentPicker.js";
 import { GrokOauthProgressNotice } from "./GrokOauthProgress.js";
 import { ChatDialog } from "./ModalOverlay.js";
+import { withheldKeyWords } from "./ProviderKeyNotice.js";
 import { ApiKeyIcon, LocalModelIcon } from "./WelcomeCardIcons.js";
 
 interface ChoiceModel { readonly provider: string; readonly model: string; readonly label: string }
@@ -49,8 +50,10 @@ export function ModelChoice({ agents, agentsLoading, localModels, onRefreshLocal
     busyRef.current = true;
     setBusy(true);
     setProblem("");
+    let failed = key ? "Could not set up this provider. Try again." : "Could not sign in with X. Try again.";
     try {
-      if (key) await window.agenc.setProviderKey(key.envVar, key.value);
+      // Why a key could not be saved says what to do about it.
+      if (key) await window.agenc.setProviderKey(key.envVar, key.value).catch((error: unknown) => { failed = cleanIpcError(error) || failed; throw error; });
       else if (!await window.agenc.grokOauthStatus() && current()) await startGrokOauthLogin();
       if (!current()) return;
       if (isSelectableAuthProvider(id)) await window.agenc.setProviderAuthMode(id, method === "x" ? "oauth" : "api-key");
@@ -59,12 +62,14 @@ export function ModelChoice({ agents, agentsLoading, localModels, onRefreshLocal
       const model = await onCloudModel(id, method);
       if (!current()) return;
       if (!model) {
-        setProblem("No models are available for this provider.");
+        // The computer's own settings can point the provider to another server. Then the saved key stays unused, and why is worth more than "no models".
+        const held = key && (await window.agenc.withheldProviderKeys().catch(() => [])).find(entry => entry.key === key.envVar);
+        if (current()) setProblem(held ? withheldKeyWords(held).detail : "No models are available for this provider.");
         return;
       }
       onPick("agenc", id, model);
     } catch {
-      if (current()) setProblem(key ? "Could not set up this provider. Try again." : "Could not sign in with X. Try again.");
+      if (current()) setProblem(failed);
     } finally {
       if (current()) {
         busyRef.current = false;

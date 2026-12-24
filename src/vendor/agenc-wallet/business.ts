@@ -2,6 +2,8 @@
 import type { DeliveryFile } from "./delivery-files.js";
 
 export interface JobParties {
+  /** Kept with the verified claim even when the worker later gives it back. */
+  rewardMint?: string;
   creatorWallet: string;
   creatorProfile?: string;
   workerRegistration: string | null;
@@ -20,6 +22,8 @@ export interface JobAction extends JobLink {
   id: string;
   agentId: string;
   event: "review" | "dispute" | "refund" | "unreadable";
+  finalMissingFile?: true;
+  missingFiles?: string[];
   title: string;
   dueAt: number | null; // Unix ms
   stage: "new" | "soon" | "due";
@@ -99,10 +103,22 @@ export interface BusinessMethods {
     params: { agentId: string; task: string; hash: string; note: string };
     result: { hash: string };
   };
-  "work.quoteManual": {
-    params: { agentId: string };
-    result: import("./types.js").EarnFundingQuote;
+  /**
+   * The owner's own delivery for a job this agent took, in place of its room's result (0.1.37). It sends nothing:
+   * `work.quote` submit shows it with its costs and waits for the owner's yes. An agent may write for itself only.
+   * `files` go beside the text, up to eight, each with the name the job asks for. Without them a job that names one
+   * text file gets the text as that file. All of it must fit one message (`MAX_FRAME_BYTES`).
+   */
+  "work.write": {
+    params: { agentId: string; task: string; text: string; claimId?: string; files?: { name: string; base64: string }[] };
+    result: { hash: string };
   };
+  /** `task`: the one job the worker is set up for. `closed` says why nobody can take that one now, `unavailable` that it could not be read. Without it the job is open. */
+  "work.quoteManual": {
+    params: { agentId: string; task?: string };
+    result: import("./types.js").EarnFundingQuote & { closed?: { task: string; code: string; message: string; retryable: boolean } };
+  };
+  /** Figures that were asked for with a `task` are for that job: it is read once more, and nothing starts when it is not open. */
   "work.startManual": {
     params: { agentId: string; fundingQuoteId: string };
     result: import("./types.js").AgentView;
