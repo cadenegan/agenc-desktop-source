@@ -206,11 +206,18 @@ describe("environment and denied paths", () => {
     // signal 0, which delivers nothing.
     expect(profile).toContain("(deny signal)\n(allow signal (target same-sandbox))\n");
     expect(profile).toContain("(allow signal (signal-number 0))\n");
+    // Nor what another program was started with.
+    expect(profile).toContain('(deny sysctl-read (sysctl-name-prefix "kern.procargs"))\n' +
+      "(deny process-info-pidinfo)\n(allow process-info-pidinfo (target self) (target same-sandbox))\n");
     // No window or dialog: the window server, the system's alerts and Touch ID or password sheets are out of reach.
     expect(profile).toContain('(deny mach-lookup (global-name "com.apple.windowserver.active") (global-name "com.apple.windowserver") ' +
       '(global-name "com.apple.UNCUserNotification") (global-name "com.apple.UNCUserNotificationAgent") ' +
       '(global-name "com.apple.CoreAuthentication.agent") (global-name "com.apple.CoreAuthentication.agent.libxpc") ' +
       '(global-name "com.apple.CoreAuthentication.daemon") (global-name "com.apple.CoreAuthentication.daemon.libxpc"))');
+    // No microphone and no camera, and other apps' preferences only where writes are open.
+    for (const operation of ["device-microphone", "device-camera", "user-preference-write"]) expect(profile).toContain(`(if (defined? '${operation}) (deny ${operation}))\n`);
+    expect(seatbeltCommand({ ...plan, harness: "claude-code" }, { file: "/usr/local/bin/claude", args: [] }, "/private/tmp/agenc-oa-1/p.sb").files[0]!.content)
+      .not.toContain("user-preference-write");
     // Nothing started outside the wall for it: LaunchServices opens nothing, and no Apple Event leaves.
     expect(profile).toContain("(deny lsopen)\n(deny appleevent-send)\n");
     expect(profile).toContain("(deny authorization-right-obtain)\n");
@@ -310,6 +317,8 @@ describe("environment and denied paths", () => {
     const approvals = settings.filter(setting => setting.includes("approval_mode"));
     expect(approvals).toContain('mcp_servers.agenc_market.tools.market_post.approval_mode="approve"');
     expect(approvals).toContain('mcp_servers.agenc_market.tools.market_find.approval_mode="approve"');
+    // The two that can send the agent's words to other people are asked for, call by call (marketToolAsk.ts).
+    for (const tool of ["market_job", "market_inquiry"]) expect(approvals.some(setting => setting.includes(`.${tool}.`))).toBe(false);
     // Only Market tools, only on the server whose command this same launch sets: no other server, no command or file ask.
     for (const setting of approvals) expect(setting).toMatch(/^mcp_servers\.agenc_market\.tools\.market_[a-z_]+\.approval_mode="approve"$/);
     expect(settings).toContain(`mcp_servers.agenc_market.command="${BRIDGE.command}"`);
@@ -516,7 +525,8 @@ describe("OutsideAgentLauncher", () => {
     const profile = readFileSync(gateway.args[1]!, "utf8");
     expect(profile).toContain(`(allow file-read* file-write* (subpath "${canonicalPath(hermesHome)}") (subpath "${canonicalPath(`${hermesHome}-run`)}"))`);
     expect(profile).toContain(`(deny file-read* file-write* (subpath "${canonicalPath(join(home, ".hermes"))}"))`);
-    expect(profile).not.toContain(`(subpath "${canonicalPath(join(home, ".hermes"))}") (subpath`);
+    // The person's own Hermes is in no list of what is open again.
+    expect(profile.split("\n").filter(line => line.startsWith("(allow") && line.includes(`(subpath "${canonicalPath(join(home, ".hermes"))}")`))).toEqual([]);
     for (const run of runs) {
       expect(run.env).toMatchObject({ HERMES_HOME: hermesHome, HERMES_GATEWAY_LOCK_DIR: join(hermesHome, "locks"),
         XDG_RUNTIME_DIR: `${hermesHome}-run`, HERMES_DISABLE_LAZY_INSTALLS: "1", DEEPSEEK_API_KEY: "deepseek-key" });
@@ -671,6 +681,7 @@ describe("OutsideAgentLauncher", () => {
     // Its own tmux and screen servers go in that folder: the wall refuses the person's.
     expect(program.env.TMUX_TMPDIR).toBe(configDir);
     expect(program.env.SCREENDIR).toBe(configDir);
+    expect(program.env.PM2_HOME).toBe(join(configDir, "pm2"));
     expect(launcher.liveCount).toBe(1);
     started[0]!.onEnd();
     started[0]!.onEnd();
@@ -704,6 +715,42 @@ describe("OutsideAgentLauncher", () => {
     }
     expect(() => assertProjectAllowed({ ...plan, cwd: "/tmp/agenc-wall-test-project" })).not.toThrow();
     expect(() => assertProjectAllowed({ ...plan, cwd: home })).not.toThrow();
+  });
+
+  it("gives a nonstandard temporary folder its own mount before restoring the project and bridge", () => {
+    const root = realpathSync(temp());
+    const scratch = temp(root);
+    const link = join(root, "scratch-link");
+    symlinkSync(scratch, link, "dir");
+    const plan: ConfinementPlan = { harness: "claude-code", home: root, cwd: temp(scratch), tempDir: link,
+      userDataPath: join(root, "ud"), walletSocketDir: temp(scratch), controlSocketDir: temp(scratch),
+      configDir: temp(scratch), uid: 1000 };
+    const command = bubblewrapCommand(plan, { file: "/bin/true", args: [] }, { scope: null, devices: () => [], runEntries: () => [] });
+    const args = command.args.join(" ") + " ";
+    expect(args).toContain("--tmpfs /tmp ");
+    const mount = args.indexOf(`--tmpfs ${scratch} `);
+    expect(mount).toBeGreaterThan(args.indexOf("--bind / / "));
+    for (const dir of [plan.cwd, plan.configDir]) {
+      expect(args.indexOf(`--bind ${dir} ${dir} `)).toBeGreaterThan(mount);
+    }
+    expect(args.indexOf(`--ro-bind ${plan.controlSocketDir} ${plan.controlSocketDir} `)).toBeGreaterThan(mount);
+    expect(args).not.toContain(`--bind ${scratch} `);
+    expect(args).not.toContain(`--bind ${plan.walletSocketDir} `);
+    if (process.platform === "linux") expect(() => assertProjectAllowed({ ...plan, cwd: scratch })).toThrow("temporary files");
+  });
+
+  it("keeps a temporary folder private even inside a writable project", () => {
+    const root = realpathSync(temp());
+    const project = temp(root);
+    const scratch = temp(project);
+    const plan: ConfinementPlan = { harness: "codex", home: root, cwd: project, tempDir: scratch,
+      userDataPath: join(root, "ud"), walletSocketDir: temp(scratch), configDir: temp(scratch), uid: 1000 };
+    expect(() => assertProjectAllowed(plan)).not.toThrow();
+    const command = bubblewrapCommand(plan, { file: "/bin/true", args: [] }, { scope: null, devices: () => [], runEntries: () => [] });
+    const args = command.args.join(" ") + " ";
+    const projectBind = args.indexOf(`--bind ${project} ${project} `);
+    expect(projectBind).toBeGreaterThan(0);
+    expect(args.indexOf(`--tmpfs ${scratch} `)).toBeGreaterThan(projectBind);
   });
 
   it("refuses a project inside a private folder", async () => {

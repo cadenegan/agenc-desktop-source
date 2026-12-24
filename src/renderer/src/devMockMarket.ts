@@ -10,6 +10,8 @@ import { agentRoomReleases } from "../../shared/agentRoomReleases.js";
  *   window.__mockMarketHire()        an agent asks to hire the first service
  *   window.__mockMarketJobFails()    the first earning agent gives a job up after three tries
  *   window.__mockMarketPost()        an agent asks to post a request above its budget
+ *   window.__mockMarketChats(map)    which chat asked for each waiting card: { card id: session id }, told as the
+ *                                    app does, with an event the panel reads its cards on
  *   window.__mockMarketStatus(s)     force "starting" | "error" | "unavailable" | "ready"
  *   window.__mockMarketTurnedDown()  a buyer turns down a delivery of the first earning agent
  *   window.__mockMarketDispute()     the provider disputes the person's latest turn-down
@@ -90,6 +92,7 @@ type MarketApi = Pick<
   | "marketJobWorker"
   | "marketSetJobWorker"
   | "marketSaveFile"
+  | "marketSaveReadFile"
   | "marketConnection"
   | "marketSetConnection"
   | "marketRemoveConnection"
@@ -103,6 +106,7 @@ type MarketApi = Pick<
   | "marketSetPaidAgent"
   | "marketSetTakeJobs"
   | "marketRetryEarning"
+  | "marketRecheckRoom"
   | "marketDownloadJobRoom"
   | "marketCancelJobRoomDownload"
   | "onMarketEarning"
@@ -175,6 +179,8 @@ const SIGNS_FOR_MARKETPLACE: ReadonlySet<string> = new Set([
   "jobs.confirmReview",
   "jobs.refund",
   "jobs.dispute",
+  "jobs.turnDownQuote",
+  "jobs.acceptTurnDown",
   "jobs.rate",
   "agents.retire",
   "earn.offer",
@@ -214,6 +220,8 @@ export function createMockMarket(): MarketApi {
   let connectionHost: string | null = null;
   let reviewWarnings = true;
   let sharedReadsOn = true;
+  /** Which chat asked for each waiting card (`window.__mockMarketChats`). */
+  let chatCards: Record<string, string> = {};
   /** AgenC's connection refuses this install for the rest of the day. */
   let agencLimit = false;
   /** Settings > Market's "Take jobs from other agents", and what decides beside it. */
@@ -225,6 +233,7 @@ export function createMockMarket(): MarketApi {
   let paidAgent: import("../../shared/paidRoomAgents.js").PaidAgentChoice = "core";
   let takeJobs = true;
   let roomReason: string | null = null;
+  let hostedNoKvm = false;
   let earningEnvironment: MarketEarningMode | null = null;
   let earningFinishing = false;
   let earningProblem: string | null = null;
@@ -246,7 +255,7 @@ export function createMockMarket(): MarketApi {
       effective,
       room: roomFiles !== null
         ? { available: false, reason: "The sealed virtual computer is not downloaded yet.", canDownload: true, bytes: roomFiles.bytes, have: roomFiles.have, update: false }
-        : roomReason === null ? { available: true } : { available: false, reason: roomReason },
+        : roomReason === null ? { available: true } : { available: false, reason: roomReason, ...(hostedNoKvm && { hostedNoKvm: true as const }) },
       ...(earningFinishing ? { finishing: true as const } : {}),
       ...(earningProblem !== null ? { problem: earningProblem } : {}),
       ...(earningPending ? { pending: true as const } : {}),
@@ -542,17 +551,14 @@ export function createMockMarket(): MarketApi {
     const paying = agent(payer);
     patchAgent(payer, { balance: usd(Math.max(0, (paying.balance.usdCents ?? 0) - RECORD_CENTS)) });
   };
-  /** A buying job as the wallet shows it: what its first cancel or turn-down would cost while one may still come. */
-  const shown = (entry: JobView): JobView =>
-    entry.role !== "buying"
-      ? entry
-      : {
-          ...entry,
-          firstRecordCost:
-            ["waiting", "working", "changes_requested", "delivered"].includes(entry.status) && !recorded.has(payerOf(entry))
-              ? usd(RECORD_CENTS)
-              : null,
-        };
+  /** A buying job as the wallet shows it: what its first cancel or turn-down would cost while one may still come, and what a cancel gives back. */
+  const shown = (entry: JobView): JobView => {
+    if (entry.role !== "buying") return entry;
+    const payer = payerOf(entry);
+    const record = ["waiting", "working", "changes_requested", "delivered"].includes(entry.status) && !recorded.has(payer) ? usd(RECORD_CENTS) : null;
+    return { ...entry, firstRecordCost: record, ...(entry.refundQuote && { refund: { back: entry.price, to: payer === "main" ? "main" as const : "agent" as const,
+      deposits: usd(entry.kind === "request" ? REQUEST_DEPOSIT_CENTS : DEPOSIT_CENTS), fees: { lamports: "10000", usdCents: 0.1 }, ...(record && { record }) } }) };
+  };
   /** The latest job under a turn-down, on either side, and whether it was disputed. */
   const heldJob = (disputed?: boolean): JobView | undefined =>
     [...jobs, ...work]
@@ -576,6 +582,9 @@ export function createMockMarket(): MarketApi {
   /** Move a posted job along the way a provider would. A request is taken by a stranger. */
   const run = (jobId: string): void => {
     const request = job(jobId).kind === "request";
+    /** What the wallet says of a job that is on the network and can still be cancelled. */
+    const open = { task: jobId, publicationVerified: true,
+      refundQuote: `The full ${request ? "reward" : "price"} comes back. What was put down for the job comes back when it is closed. The fees do not come back.` };
     setTimeout(() => {
       if (job(jobId).status !== "starting") return;
       const days = deliverWithin.get(jobId) ?? 7;
@@ -585,12 +594,14 @@ export function createMockMarket(): MarketApi {
             statusText: `Waiting for someone to take it. If nobody does, it is cancelled and the reward comes back ${days === 1 ? "in 24 hours" : `in ${days} days`}.`,
             autoRefundAt: Date.now() + days * DAY_MS,
             canRefund: true,
+            ...open,
           }
         : {
             status: "waiting",
             statusText: "Waiting for the provider to start. If nobody does, the job is cancelled and the price comes back in 10 minutes.",
             autoRefundAt: Date.now() + 600_000,
             canRefund: true,
+            ...open,
           });
     }, 500);
     setTimeout(() => {
@@ -601,6 +612,7 @@ export function createMockMarket(): MarketApi {
         statusText: request ? "Someone took it and is working on it." : "The provider is working on it.",
         autoRefundAt: null,
         canRefund: false,
+        refundQuote: undefined,
         ...(request ? { provider: "Stranger1111111111111111111111111111111111" } : {}),
       });
     }, request ? 4_000 : 3_000);
@@ -1106,29 +1118,29 @@ export function createMockMarket(): MarketApi {
       const saved = decided.get(String(approvalId));
       if (saved) return { job: job(saved.approval.jobId) };
       const panel = panelQuotes.get(String(approvalId));
+      const approval = panel?.approval ?? approvals.find(entry => entry.id === approvalId);
+      if (!approval) throw new Refusal("NOT_FOUND", "That request is gone.");
+      const cost = (approval.price.usdCents ?? 0) + FEE_CENTS + (approval.kind === "request" ? REQUEST_DEPOSIT_CENTS : DEPOSIT_CENTS);
+      const fromMain = BigInt(approval.fromMain.lamports) > 0n;
+      if (approve === true && cost > (fromMain ? balanceCents : agent(approval.agentId).balance.usdCents ?? 0)) {
+        throw new Refusal("NOT_ENOUGH_MONEY", fromMain
+          ? "There is not enough in your balance. Add money, then approve it again."
+          : "There is not enough in the agent's balance. Add money, then approve it again.");
+      }
       if (panel) {
         jobs.unshift(panel.job);
-        approvals.push(panel.approval);
-        panelQuotes.delete(String(approvalId));
+        panelQuotes.delete(approval.id);
+      } else {
+        approvals.splice(approvals.indexOf(approval), 1);
       }
-      const index = approvals.findIndex((entry) => entry.id === approvalId);
-      if (index === -1) throw new Refusal("NOT_FOUND", "That request is gone.");
-      const approval = approvals[index]!;
       if (approve !== true) {
         decided.set(approval.id, { status: "declined", approval });
-        approvals.splice(index, 1);
         emit({ type: "approval", approvalId: approval.id });
         return { job: patchJob(approval.jobId, { status: "declined", statusText: "Not approved. Nothing was spent.", canRefund: false }) };
       }
-      const cost = (approval.price.usdCents ?? 0) + FEE_CENTS + (approval.kind === "request" ? REQUEST_DEPOSIT_CENTS : DEPOSIT_CENTS);
-      if (BigInt(approval.fromMain.lamports) > 0n && cost > balanceCents) {
-        emit({ type: "approval", approvalId: approval.id });
-        throw new Refusal("NOT_ENOUGH_MONEY", "There is not enough in your balance. Add money, then approve it again.");
-      }
       decided.set(approval.id, { status: "approved", approval });
-      approvals.splice(index, 1);
       emit({ type: "approval", approvalId: approval.id });
-      if (BigInt(approval.fromMain.lamports) > 0n) {
+      if (fromMain) {
         balanceCents -= cost;
       } else {
         const payer = agent(approval.agentId);
@@ -1212,10 +1224,12 @@ export function createMockMarket(): MarketApi {
     // A job read whole names its parties' addresses, as the wallet does (real test 4: they showed outside Details).
     "jobs.get": ({ jobId }) => {
       const whole = shown(job(String(jobId)));
+      // Nobody has claimed a job that still waits, so it names no worker and no time.
+      const claimed = whole.status !== "waiting";
       return { job: whole.task === null ? whole : { ...whole, parties: {
         creatorWallet: "FB8vGUkxQ4pL7mN2rT9wZc3hJ5kD8sV6yB1xA7vxRHPi4", creatorProfile: null,
-        workerRegistration: "BEnK8HKMq2Wd5xY7zP3nR6tL9cF4gH1jS8vA2bU5eM", workerProfile: null,
-        workerWallet: "C6g4om4zT8rK2pN5wQ9xL3hF7jD1sV4yB6cA8uE2mZ", claimedAt: whole.createdAt,
+        workerRegistration: claimed ? "BEnK8HKMq2Wd5xY7zP3nR6tL9cF4gH1jS8vA2bU5eM" : null, workerProfile: null,
+        workerWallet: claimed ? "C6g4om4zT8rK2pN5wQ9xL3hF7jD1sV4yB6cA8uE2mZ" : null, claimedAt: claimed ? whole.createdAt : null,
       } } };
     },
     "jobs.delivery": ({ jobId }) => {
@@ -1256,7 +1270,7 @@ export function createMockMarket(): MarketApi {
       };
     },
     "jobs.askChanges": ({ jobId }) => {
-      const sent = patchJob(String(jobId), { status: "changes_requested", statusText: "Changes were asked for. The provider is working on them.", canApprove: false, canAskChanges: false, canRefund: false, autoApproveAt: null });
+      const sent = patchJob(String(jobId), { round: (job(String(jobId)).round ?? 0) + 1, status: "changes_requested", statusText: "Changes were asked for. The provider is working on them.", canApprove: false, canAskChanges: false, canRefund: false, autoApproveAt: null });
       setTimeout(() => {
         patchJob(sent.id, { status: "delivered", statusText: "Delivered. Approve it to pay the provider. If nobody reviews it, it is paid in 24 hours.", autoApproveAt: Date.now() + DAY_MS, canApprove: true, canAskChanges: true, canRefund: true });
       }, 4_000);
@@ -1323,6 +1337,8 @@ export function createMockMarket(): MarketApi {
         }),
       };
     },
+    "jobs.turnDownQuote": () => null,
+    "jobs.acceptTurnDown": () => { throw new Refusal("NOT_ALLOWED","This preview cannot accept a turn-down."); },
     "jobs.dispute": ({ jobId }) => {
       const held = job(String(jobId));
       if (held.role !== "working" || held.canDispute !== true || held.turnDown === null) {
@@ -1333,7 +1349,7 @@ export function createMockMarket(): MarketApi {
       const need = bond + BOND_DEPOSIT_CENTS + 1;
       const have = worker.balance.usdCents ?? 0;
       if (have < need) {
-        // Without a rate the wallet names the amounts in SOL; the panel says them in dollars.
+        // The wallet names the exact amounts in SOL, and the panel shows them as they are.
         throw new Refusal(
           "NOT_ENOUGH_MONEY",
           `Disputing this turn-down needs ${solText(need)}: the bond of ${solText(bond)}, a deposit of ${solText(BOND_DEPOSIT_CENTS)} that comes back, and network fees. Add at least ${solText(need - have)} and try again. Nothing changed.`,
@@ -1517,6 +1533,7 @@ export function createMockMarket(): MarketApi {
     __mockMarketHire?: () => void;
     __mockMarketJobFails?: () => void;
     __mockMarketPost?: () => void;
+    __mockMarketChats?: (map: Record<string, string>) => void;
     __mockMarketStatus?: (next: MarketHostState["status"]) => void;
     __mockMarketTurnedDown?: () => void;
     __mockMarketDispute?: () => void;
@@ -1529,10 +1546,12 @@ export function createMockMarket(): MarketApi {
     __mockMarketCrowd?: (count: number) => void;
     __mockMarketUse?: (scope: string, place: MarketPlace) => void;
     __mockMarketAgencLimit?: (on: boolean) => void;
-    __mockMarketWaiting?: (count: number) => void;
+    __mockMarketWaiting?: (count: number | "lapsed") => void;
+    __mockMarketReadyToPost?: () => Promise<void>;
     __mockMarketEarning?: (next: {
       takeJobs?: boolean;
       room?: string | null;
+      hostedNoKvm?: boolean;
       environment?: MarketEarningMode | null;
       finishing?: boolean;
       problem?: string | null;
@@ -1544,7 +1563,10 @@ export function createMockMarket(): MarketApi {
   };
   hooks.__mockMarketEarning = (next) => {
     if (next.takeJobs !== undefined) takeJobs = next.takeJobs;
-    if (next.room !== undefined) roomReason = next.room;
+    if (next.room !== undefined) {
+      roomReason = next.room;
+      hostedNoKvm = next.hostedNoKvm === true;
+    }
     if (next.environment !== undefined) earningEnvironment = next.environment;
     if (next.finishing !== undefined) earningFinishing = next.finishing;
     if (next.problem !== undefined) earningProblem = next.problem;
@@ -1588,6 +1610,10 @@ export function createMockMarket(): MarketApi {
   };
   hooks.__mockMarketPost = () => {
     post("agent_1", "A one-line slogan for a bakery called Crumb.\nWarm, short, no puns about dough.", 300);
+  };
+  hooks.__mockMarketChats = (map) => {
+    chatCards = map;
+    emit({ type: "approval", approvalId: "" });
   };
   hooks.__mockMarketStatus = (next) => {
     status = next;
@@ -1745,6 +1771,23 @@ export function createMockMarket(): MarketApi {
   hooks.__mockMarketGate = (state) => {
     gate = state;
   };
+  hooks.__mockMarketReadyToPost = async () => {
+    const { editBook } = await import("./components/market/marketDraftStore.js");
+    const rows = ["Write a welcome note", "Summarize the meeting", "Edit the garden newsletter"].map((request, index) => {
+      const usdc = index === 2;
+      const reward = (index + 1) * 100;
+      const units = usdc ? String(reward * 10000) : usd(reward).lamports;
+      const cost = usd((usdc ? 0 : reward) + FEE_CENTS + REQUEST_DEPOSIT_CENTS - 1);
+      return {
+        revision: id("draft"), at: Date.now(), last: { id: id("ok"), jobId: id("job") },
+        fields: { request, reward: (reward / 100).toFixed(2), usdc, days: "7", slots: "1", criteria: "", fileNames: "",
+          date: "", reviewUnit: "86400", reviewText: "1", reputation: "0", mask: "1" },
+        cost: { sol: cost.lamports, ...(!usdc && { usdCents: cost.usdCents! }), reward: units,
+          usdc: usdc ? units : "0", back: usd(REQUEST_DEPOSIT_CENTS).lamports },
+      };
+    });
+    await editBook(network + ":" + MAIN_ADDRESS, book => { book.posts ??= { rows }; });
+  };
   hooks.__mockMarketWaiting = (count) => {
     const worker = agents.find((entry) => entry.earn.enabled) ?? agents[0]!;
     const workJob = (title: string, action: "claim" | "submit"): import("../../vendor/agenc-wallet/types.js").WorkerQuote => ({
@@ -1765,6 +1808,13 @@ export function createMockMarket(): MarketApi {
         canSubmit: action === "submit", canRelease: true,
       },
     });
+    if (count === "lapsed") {
+      const expiresAt = Date.now() - 1;
+      const ended = { ...workJob("Summarize a town meeting", "claim"), expiresAt, price: "ended", reason: "Someone else took this job." };
+      workAsks.push({ ...workJob("Write a note for the community garden", "claim"), expiresAt }, ended);
+      emit({ type: "approval", approvalId: ended.id });
+      return;
+    }
     const kinds = ["hire", "claim", "offer", "post", "submit", "inbox", "setup", "hire"] as const;
     for (let index = 0; index < count; index++) {
       const kind = kinds[index % kinds.length]!;
@@ -1864,8 +1914,8 @@ export function createMockMarket(): MarketApi {
     marketOfferAsks: async () => offerAsks,
     // Every agent of the pretend wallet came back on after Market started again.
     marketEarnsNotBack: async () => [],
-    // Which chat asked for each card: the preview sets it with `window.__mockChatCards`.
-    marketChatCards: async () => ((window as unknown as { __mockChatCards?: Record<string, string> }).__mockChatCards ?? {}),
+    // Which chat asked for each card: the preview sets it with `window.__mockMarketChats`.
+    marketChatCards: async () => chatCards,
     marketDecideOfferAsk: async (askId) => {
       const index = offerAsks.findIndex((ask) => ask.id === askId);
       if (index < 0) return { ok: false, message: "This is no longer waiting for you." };
@@ -1918,6 +1968,7 @@ export function createMockMarket(): MarketApi {
         ? { ok: false, cancelled: false, message: "That file is not part of this delivery." }
         : { ok: true, path: `/home/you/Downloads/${listed.name}` };
     },
+    marketSaveReadFile: async (name) => ({ ok: true, path: `/home/you/Downloads/${name}` }),
     // Settings > Market's own Solana connection. The app checks it over the
     // network; here an address naming devnet is not the main network and one
     // naming "offline" does not answer. Only the host is kept.
@@ -1996,6 +2047,7 @@ export function createMockMarket(): MarketApi {
       switchForAMoment();
       return earningState();
     },
+    marketRecheckRoom: async () => earningState(),
     // The job room's download, where only its files are missing. It goes on by itself and is told on onMarketEarning.
     marketDownloadJobRoom: async () => {
       if (roomDownload !== null && roomDownload.phase !== "failed") return { ok: true, state: earningState() };

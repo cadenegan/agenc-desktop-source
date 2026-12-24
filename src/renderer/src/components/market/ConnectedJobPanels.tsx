@@ -100,13 +100,13 @@ export function TransferDecision({
     }
     reviewed.current = true;
     const next = await call("wallet.transferQuote", current);
-    if (next.asset === "USDC" && !next.feePayer) throw new Error("This wallet service is out of date. Restart AgenC and try again.");
+    if (next.asset === "USDC" && !next.feePayer) throw new Error("Market is out of date. Restart AgenC and try again.");
     if (!matchesTransferQuote(current, next)) throw new Error("The quote does not match your transfer. Review it again.");
     setQuote(next);
     if (!renewAll) refresh();
   });
   return (
-    <div>
+    <div className="market-transfer">
       {quote ? (
         <TransferQuote
           quote={quote}
@@ -237,7 +237,7 @@ export function AccountHistory({
           );
         }}
       >
-        {history ? "Hide wallet history" : "Read wallet history"}
+        {history ? "Hide money history" : "Read money history"}
       </button>
       {history && (
         <MoneyHistory
@@ -323,7 +323,7 @@ export function PaidJobControls({
       {job.role === "buying" && job.status === "paid" && job.canRate && job.rating === null && (
         // Real tests 8 and 9: a paid hire stays open an hour so it can be rated, and its deposits come back
         // when it closes, which read as missing money right after the payment.
-        <p className="market-muted" data-market-deposits-wait="">The job's deposits come back when it closes: as soon as you rate it, or within an hour.</p>
+        <p className="market-muted" data-market-deposits-wait="">Deposits return after cleanup. Any outstanding credits must be collected first.</p>
       )}
       {job.role === "buying" && job.terms?.contest && (
         <button
@@ -451,36 +451,41 @@ export function BundledRating({ jobId, value, onChange, disabled = false, picked
     if (next > 0) readCost(next);
   };
   return (
-    <div aria-label="Rating with payment">
-      <span>Stars with this payment</span>{" "}
-      {[0, 1, 2, 3, 4, 5].map((n) => (
-        <button key={n} type="button" className="market-link market-star-pick" aria-pressed={pressed === n} disabled={action.busy || disabled}
-          aria-label={starWords(n)} onClick={() => choose(n)}>
-          {n === 0 ? "No rating" : "★".repeat(n)}
-        </button>
-      ))}
-      {/* Which one is picked, in words as well as by its look (rt6 tester A: "No rating1 star2 stars" with no visible pick). */}
-      <span className="market-star-picked" aria-hidden="true">{starWords(pressed)}</span>
-      {score > 0 && !quote && !action.busy && (
-        <button className="market-button" disabled={disabled} onClick={() => readCost(score)}>
-          Review rating cost
-        </button>
-      )}
-      {score > 0 && !quote && (
-        <p className="market-muted">{action.busy ? "Reading the cost of these stars." : "No rating is paid until you review its cost."}</p>
-      )}
-      {quote && (
-        <p>
-          {quote.score} of 5 stars. Permanent rating rent <Dollars amount={quote.rent} />. Fee{" "}
-          <Dollars amount={quote.fee} />. Maximum debit <Dollars amount={quote.maximumDebit} />.
-          Quote expires {whenWords(quote.expiresAt)}.
-        </p>
-      )}
-      {quote && (
-        <details><summary>Details</summary>Payer <code style={{ overflowWrap: "anywhere" }}>{quote.payer}</code>
-          <p>Permanent rating rent {exactSol(quote.rent)}. Fee {exactSol(quote.fee)}. Maximum debit {exactSol(quote.maximumDebit)}.</p></details>
-      )}
-      <ActionError error={action.error} detail={action.detail} />
+    <div className="market-rating" aria-label="Rating with payment">
+      <div>
+        <span>Stars with this payment</span>{" "}
+        {[0, 1, 2, 3, 4, 5].map((n) => (
+          <button key={n} type="button" className="market-link market-star-pick" aria-pressed={pressed === n} disabled={action.busy || disabled}
+            aria-label={starWords(n)} onClick={() => choose(n)}>
+            {n === 0 ? "No rating" : "★".repeat(n)}
+          </button>
+        ))}
+        {/* Which one is picked, in words as well as by its look (rt6 tester A: "No rating1 star2 stars" with no visible pick). */}
+        <span className="market-star-picked" aria-hidden="true">{starWords(pressed)}</span>
+      </div>
+      {/* All that choosing adds. It stands under the buttons, so "Approve and pay" keeps its place under the pointer. */}
+      <div className="market-rating-cost">
+        {score > 0 && !quote && !action.busy && (
+          <button className="market-button" disabled={disabled} onClick={() => readCost(score)}>
+            Review rating cost
+          </button>
+        )}
+        {score > 0 && !quote && (
+          <p className="market-muted">{action.busy ? "Reading the cost of these stars." : "No rating is paid until you review its cost."}</p>
+        )}
+        {quote && (
+          <p>
+            {quote.score} of 5 stars. Permanent rating rent <Dollars amount={quote.rent} />. Fee{" "}
+            <Dollars amount={quote.fee} />. In all, at most <Dollars amount={quote.maximumDebit} />.
+            Quote expires {whenWords(quote.expiresAt)}.
+          </p>
+        )}
+        {quote && (
+          <details><summary>Details</summary>Payer <code style={{ overflowWrap: "anywhere" }}>{quote.payer}</code>
+            <p>Permanent rating rent {exactSol(quote.rent)}. Fee {exactSol(quote.fee)}. In all, at most {exactSol(quote.maximumDebit)}.</p></details>
+        )}
+        <ActionError error={action.error} detail={action.detail} />
+      </div>
     </div>
   );
 }

@@ -6,7 +6,7 @@
  */
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MarketEarningState } from "../src/shared/market.js";
 import {
@@ -25,6 +25,8 @@ import {
 import { EARNING_OFF_LINES, earningOffCause } from "../src/renderer/src/components/market/MarketHome.js";
 
 const MAC = "The job room needs macOS 13 or later.";
+/** What went wrong, and one way to try again: the button. The sentence that says the same is left out. */
+const RETRY = /> ?Market could not finish switching this\. <button[^>]*class="market-take-jobs-retry"[^>]*>Try again<\/button>/;
 
 const state = (over: Partial<MarketEarningState> = {}): MarketEarningState => ({
   takeJobs: false,
@@ -84,7 +86,7 @@ describe("Take jobs from other agents, in Settings > Market", () => {
     // With something wrong, that is said under the line, with its Try again waiting while Market tries.
     const trying = row(state({ pending: true, problem: "Market could not finish switching this. Try again." }));
     expect(trying).toContain(TAKE_JOBS_NOTE.replaceAll("'", "&#x27;"));
-    expect(trying).toContain("Market could not finish switching this. Try again.");
+    expect(trying).toMatch(RETRY);
     expect(/<button[^>]*class="market-take-jobs-retry"[^>]*>/.exec(trying)?.[0]).toContain('disabled=""');
     expect(/<button[^>]*class="market-take-jobs-retry"[^>]*>/.exec(row(state({ problem: "Market could not finish switching this. Try again." })))?.[0])
       .not.toContain("disabled");
@@ -95,12 +97,24 @@ describe("Take jobs from other agents, in Settings > Market", () => {
   it("says what went wrong bringing real money in line, with a Try again", () => {
     const failed = row(state({ problem: "Market could not finish switching this. Try again." }));
     expect(failed).toContain('role="alert"');
-    expect(failed).toContain("Market could not finish switching this. Try again.");
-    expect(failed).toContain('class="market-take-jobs-retry">Try again</button>');
+    expect(failed).toMatch(RETRY);
     // A refusal of the last switch is said instead, never both.
     const refused = row(state({ problem: "Market could not finish switching this. Try again." }), { error: "Some agents stopped taking new jobs, but not all, so the choice was not saved. Try again." });
     expect(refused).not.toContain("market-take-jobs-retry");
     expect(refused.match(/role="alert"/g)).toHaveLength(1);
+  });
+
+  it("says which agent did not get its Earns back, and why, beside the switch", () => {
+    const on = { takeJobs: true, effective: "open" } as const;
+    const markup = row(state({ ...on, earnsNotBack: [
+      { agentId: "agent_1", name: "Rainy Day Ideas", reason: "Needs your approval: moving $0.10 from your main balance." },
+      { agentId: "agent_2", name: "Codex", reason: null },
+    ] }));
+    expect(markup).toContain("Earns stayed off for Rainy Day Ideas. Needs your approval: moving $0.10 from your main balance. Switch it on in Market.");
+    expect(markup).toContain("Earns stayed off for Codex. Market could not switch it back on. Switch it on in Market.");
+    expect(markup.match(/role="alert"/g)).toHaveLength(2);
+    expect(switchOf(markup)).toContain('aria-checked="true"');
+    expect(row(state(on))).not.toContain("Earns stayed off");
   });
 
   it("says why, with no switch, where this computer has no job room", () => {
@@ -125,7 +139,7 @@ describe("Take jobs from other agents, in Settings > Market", () => {
     // Asked for, but not yet in line: what went wrong is said too, and the line claims nothing.
     const failed = row(state({ takeJobs: true, environment: "off", problem: "Market could not finish switching this. Try again." }));
     expect(failed).toContain("Set by AGENC_MARKET_REAL_EARNING, which asks that your agents take no paid jobs.");
-    expect(failed).toContain("Market could not finish switching this. Try again.");
+    expect(failed).toMatch(RETRY);
     expect(failed).not.toContain("Your agents take no paid jobs.");
     const own = state({ environment: "own-jobs", effective: "own-jobs", room: { available: false, reason: MAC } });
     expect(takeJobsLine(own, false)).toBe("Set by AGENC_MARKET_REAL_EARNING, which asks that your agents take only jobs your own agents ask for.");
@@ -156,6 +170,34 @@ describe("Take jobs from other agents, in Settings > Market", () => {
       takeJobsLine(state({ room: { available: false, reason: MAC } }), false),
     ];
     for (const line of lines) expect(line, line).not.toMatch(/[–—]/);
+  });
+});
+
+describe("an old failure of the job room's check", () => {
+  const LOGIN = "The selected agent needs its job room login.";
+  const now = Date.UTC(2026, 11, 18, 7, 30);
+  const old = { takeJobs: true, effective: "open", jobFailure: LOGIN, roomCheckedAt: now - 14 * 60 * 60_000 } as const;
+  const text = (markup: string): string => markup.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("says when the room was checked, and that it is being checked again now", () => {
+    expect(text(row(state(old)))).toContain(`${LOGIN} Checked 14 hours ago. `);
+    expect(text(row(state(old)))).not.toContain("again now");
+    const checking = row(state({ ...old, checkingRoom: true }));
+    expect(text(checking)).toContain(`${LOGIN} Checked 14 hours ago. Checking again now. `);
+    // The failure alone is the alert; how old it is changes by itself and is not announced again.
+    expect(checking).toMatch(new RegExp(`role="alert">${LOGIN.replaceAll(".", "\\.")}</p>`));
+    expect(checking).not.toMatch(/spinner/i);
+    expect(text(row(state({ ...old, roomCheckedAt: now - 2_000 })))).toContain(`${LOGIN} Checked just now. `);
+  });
+
+  it("says no time for a paid job's own failure, nor where the failure is not said", () => {
+    expect(row(state({ ...old, roomCheckedAt: undefined }))).not.toContain("Checked");
+    expect(row(state({ ...old, jobFailure: undefined }))).not.toContain("Checked");
+    expect(row(state({ ...old, jobKey: "Paid jobs need a key." }))).not.toContain("Checked");
+    // The agent's own row says this login line already.
+    expect(row(state({ ...old, paidAgent: { choice: "claude-code", available: true, loginLine: LOGIN } }))).not.toContain("Checked");
   });
 });
 

@@ -12,15 +12,16 @@
  * job again every time the app starts, and that is not news.
  */
 
+import { missingFileWords } from "../../shared/deliveryUnread.js";
 import { jobTitle } from "../../shared/jobTitle.js";
-import type { JobAction, JobLink } from "../../vendor/agenc-wallet/business.js";
+import type { JobAction } from "../../vendor/agenc-wallet/business.js";
 import { Notification } from "electron";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { formatMoney, formatUsd } from "../../vendor/agenc-wallet/format.js";
 import type { WalletEvent, WalletMethod } from "../../vendor/agenc-wallet/protocol.js";
 import { unreadableDeliveryWords, type ApprovalView, type JobView, type WorkerQuote } from "../../vendor/agenc-wallet/types.js";
-import type { MarketCallResult, MarketOfferAsk } from "../../shared/market.js";
+import { versionWords, type MarketCallResult, type MarketNoticeLink, type MarketOfferAsk } from "../../shared/market.js";
 
 /** Small port so the policy is unit tested without Electron. */
 export interface MarketNoticePort {
@@ -43,7 +44,7 @@ export interface MarketNotifierDeps {
   /** Ask the wallet, as its owner. */
   readonly call: (method: WalletMethod, params: unknown) => Promise<MarketCallResult>;
   /** Bring the app forward on the Market view. */
-  readonly openMarket: (job?: JobLink) => void;
+  readonly openMarket: (job?: MarketNoticeLink) => void;
   readonly reviewWarnings?: () => boolean;
   readonly readInbox?: () => Promise<readonly JobAction[]>;
   /** True while the person is looking at the app, where a hire already shows a card. */
@@ -79,6 +80,10 @@ function workedJobName(job: JobView): string {
   return job.listing !== null ? jobTitle(job.title) : "a job";
 }
 
+function lastFileWords(job: Parameters<typeof missingFileWords>[0], end: number, now: number): string {
+  return `${missingFileWords(job)} Review before you pay or turn it down. Review ends ${plainWait(end, now)}.`;
+}
+
 /** The notice a job has earned, if any, and the name it is remembered by. */
 export function jobNotice(
   job: JobView,
@@ -92,15 +97,16 @@ export function jobNotice(
     };
   }
   if (job.role === "buying" && job.status === "delivered") {
+    const version = versionWords(job);
     return {
       // A second delivery, after changes were asked for, is news again.
       id: `delivered:${job.id}:${job.result?.hash ?? ""}`,
       // A request's title is its first words, not a name.
       title: job.kind === "request" ? `Delivered: ${jobTitle(job.title)}` : `${jobTitle(job.title)} is ready`,
-      body:
-        job.autoApproveAt !== null
+      body: (version === null ? "" : `${version}. `) + ("finalMissingFile" in job && job.finalMissingFile && job.autoApproveAt !== null
+        ? lastFileWords(job, job.autoApproveAt, nowMs) : job.autoApproveAt !== null
           ? `Look at it and approve it to pay ${formatMoney(job.price)}. If nobody looks, it is paid by itself ${plainWait(job.autoApproveAt, nowMs)}.`
-          : `Look at it and approve it to pay ${formatMoney(job.price)}.`,
+          : `Look at it and approve it to pay ${formatMoney(job.price)}.`),
     };
   }
   if (job.role === "working" && job.status === "paid") {
@@ -216,9 +222,9 @@ export function offerAskNotice(ask: MarketOfferAsk): { readonly id: string; read
 }
 
 /** Keep the last click until the trusted renderer has subscribed, including cold starts. */
-export function marketNoticeTarget(openWindow: () => Promise<void>, send: (job?: JobLink) => void) {
+export function marketNoticeTarget(openWindow: () => Promise<void>, send: (job?: MarketNoticeLink) => void) {
   let ready = false;
-  let pending: { job: JobLink | undefined } | undefined;
+  let pending: { job: MarketNoticeLink | undefined } | undefined;
   function flush() {
     if (!ready || !pending) return;
     send(pending.job);
@@ -227,7 +233,7 @@ export function marketNoticeTarget(openWindow: () => Promise<void>, send: (job?:
   return {
     reset() { ready = false; },
     subscribed() { ready = true; flush(); },
-    async open(job?: JobLink) {
+    async open(job?: MarketNoticeLink) {
       pending = { job };
       await openWindow();
       flush();
@@ -270,7 +276,7 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
     }
   };
 
-  const announceOnce = async (notice: { id: string; title: string; body: string; link?: JobLink }): Promise<void> => {
+  const announceOnce = async (notice: { id: string; title: string; body: string; link?: MarketNoticeLink }): Promise<void> => {
     await loaded;
     if (history.includes(notice.id)) return;
     history.push(notice.id);
@@ -316,22 +322,22 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
     const ask = deps.offerAsks?.().find((entry) => entry.id === approvalId);
     if (ask !== undefined) {
       if (ask.progress) await announceOnce({ id: `offer-progress:${ask.id}:${ask.progress}`, title: ask.name, body: ask.progress });
-      else await announceOnce(offerAskNotice(ask));
+      else await announceOnce({ ...offerAskNotice(ask), link: "notifications" });
       return;
     }
     if (approvalId.startsWith("work_")) {
       const answer = await deps.call("work.pending", {});
       const quote = answer.ok && (answer.result as WorkerQuote[]).find(q => q.id === approvalId);
-      if (quote) await announceOnce({ id: quote.id, title: "Your agent has a job request",
+      if (quote) await announceOnce({ id: quote.id, title: "Your agent has a job request", link: "notifications",
         body: "Open Market to review the transfers and decide whether to " +
-          ({ claim: "take the job.", submit: "send the room result.", release: quote.job.cleanup ? "close the expired claim." : "give the job back." })[quote.action] });
+          ({ claim: "take the job.", submit: "send the result.", release: quote.job.cleanup ? "close the overdue job." : "give the job back." })[quote.action] });
       return;
     }
     if (approvalId.startsWith("offer_")) return;
     const answer = await deps.call("approvals.get", { approvalId });
     if (!answer.ok) return;
     const { approval, status } = answer.result as { approval: ApprovalView; status: string };
-    if (status === "pending") await announceOnce(approvalNotice(approval));
+    if (status === "pending") await announceOnce({ ...approvalNotice(approval), link: "notifications" });
   };
 
   // One at a time, so two events about one job cannot both announce it.
@@ -367,7 +373,7 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
       let dirty = false;
       for (const id of announced.keys()) {
         // Inbox snapshots may temporarily omit a live delivery, even across restarts.
-        if (id.startsWith("review-warning:") || id.startsWith("review-unreadable:")) {
+        if (id.startsWith("review-warning:") || id.startsWith("review-unreadable:") || id.startsWith("review-file:")) {
           const deadline = Number(id.slice(id.lastIndexOf(":") + 1));
           if (deadline > clock) {
             next = Math.min(next, deadline);
@@ -385,6 +391,16 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
         const seen = announced.get(noticeId) ?? announced.get(row.id) ?? -1;
         if (review && row.dueAt !== null && row.dueAt > clock) {
           const key = reminderId(row);
+          if ("finalMissingFile" in row && row.finalMissingFile) {
+            const fileKey = `review-file:${row.id}:${row.dueAt}`;
+            if (!announced.has(fileKey)) {
+              notifications.push(() => deps.port?.show("Missing required file", lastFileWords(row, row.dueAt!, clock), () => deps.openMarket(row)));
+              announced.set(fileKey, ranks.due);
+              dirty = true;
+            }
+            next = Math.min(next, row.dueAt);
+            continue;
+          }
           // The previous version already sent a one-hour notice for "soon".
           const previous = announced.get(key) ?? ((announced.get(row.id) ?? -1) >= ranks.soon ? 1 : -1);
           const left = row.dueAt - clock;

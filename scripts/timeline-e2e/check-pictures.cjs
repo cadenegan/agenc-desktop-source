@@ -21,7 +21,10 @@ const guard = setTimeout(() => app.exit(1), 75000);
 app.whenReady().then(async () => {
   const window = new BrowserWindow({ width: 1080, height: 940, show: false, webPreferences: { sandbox: true, contextIsolation: true, offscreen: true, preload } });
   try {
-    require(join(directory, "ipc.cjs")).registerPictureViewerIpc();
+    const { mediaFiles, registerPictureViewerIpc } = require(join(directory, "ipc.cjs"));
+    // Only what belongs to a chat can be saved (mediaFiles.ts): this check's folder stands for one.
+    mediaFiles.addAppFolder(directory);
+    registerPictureViewerIpc();
     const saved = join(directory, "saved.png");
     dialog.showSaveDialog = async () => ({ canceled: false, filePath: saved });
     protocol.handle("agenc-media", request => {
@@ -69,8 +72,15 @@ app.whenReady().then(async () => {
     await key("ArrowLeft");
     await ready('return document.querySelector("[aria-label=\\\"Picture number\\\"]").textContent === "1 / 2";', "first picture");
     await key("c", { ctrlKey: true });
-    await until("native clipboard", () => clipboard.readImage().getSize().width === 320);
-    assert.deepEqual(clipboard.readImage().toBitmap(), nativeImage.createFromBuffer(images[0]).toBitmap());
+    let copied;
+    await until("native clipboard", async () => {
+      const item = (await clipboard.read()).find(entry => entry.types.includes("image/png"));
+      if (!item) return false;
+      const png = await item.getType("image/png");
+      copied = nativeImage.createFromBuffer(Buffer.from(await png.arrayBuffer()));
+      return copied.getSize().width === 320;
+    });
+    assert.deepEqual(copied.toBitmap(), nativeImage.createFromBuffer(images[0]).toBitmap());
     await key("s", { ctrlKey: true });
     await until("native save", () => existsSync(saved));
     assert.deepEqual(readFileSync(saved), images[0]);

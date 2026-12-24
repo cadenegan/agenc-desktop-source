@@ -122,7 +122,7 @@ it("sets up a local model from a credential-free first run and keeps failed choi
         });
         const js = source => win.webContents.executeJavaScript('(() => {' + source + '})()', true).catch(error => { throw Error(source + ': ' + error.message); });
         const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-        const until = async source => { for (let n = 0; n < 100; n++) { if (await js('return ' + source)) return; await pause(50); } throw Error('Timed out: ' + source + ' ' + JSON.stringify(await js('return window.fixture?.snap()'))); };
+        const until = async source => { for (let n = 0; n < 100; n++) { if (await js('return !!(' + source + ')')) return; await pause(50); } throw Error('Timed out: ' + source + ' ' + JSON.stringify(await js('return window.fixture?.snap()'))); };
         const snap = () => js('return window.fixture.snap()');
         const mode = value => js('window.fixture.mode(' + JSON.stringify(value) + ')');
         const click = async selector => {
@@ -164,7 +164,7 @@ it("sets up a local model from a credential-free first run and keeps failed choi
           untouched(await snap());
           assert.equal((await snap()).cards, 0);
           assert.equal((await snap()).chat, true);
-          assert.equal((await snap()).sidebarVisible, true, 'the rail returns when local model setup enters chat');
+          await until('window.fixture.snap().sidebarVisible'); // the rail returns when local model setup enters chat
           assert.equal((await snap()).taken, 'pending');
           await win.loadFile(process.env.LOCAL_FIRST_RUN_HTML, { search: '?resume=1' });
           await until('document.querySelectorAll(".welcome-card").length === 2'); await pause(700);

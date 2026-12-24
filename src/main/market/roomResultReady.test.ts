@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatCards, notingChatCards } from "./chatCards.js";
-import { WorkAnswers } from "./workAnswers.js";
+import { WorkPrices } from "./workPrices.js";
+import { WorkAnswers, workAnswers } from "./workAnswers.js";
 import { createRoomResultWatch, EVENT_LOOK_GAP_MS, EVENT_SETTLE_MS, noteSubmitCard, ROOM_RESULT_GAP_MS, ROOM_RESULT_READS, ROOM_RESULT_SLOW_MS, workerOfJob } from "./roomResultReady.js";
 
 const money = (lamports: string, usdCents: number | null = 1) => ({ lamports, usdCents });
@@ -8,7 +9,7 @@ const money = (lamports: string, usdCents: number | null = 1) => ({ lamports, us
 function quote(id: string, action: "claim" | "submit", task = "task1", expiresAt = Date.now() + 300_000) {
   return {
     id, agentId: "a1", action, expiresAt, charge: money("0", 0), dailyRemaining: money("0", 0), flows: [], balances: [],
-    job: { task, title: "One short sentence about the sea", reward: money("1000000", 10), payout: money("1000000", 10), deposit: money("0", 0), networkFee: money("5000", 0) },
+    job: { task, ...(action === "submit" && { claimId: "work_claim", roomResult: true }), title: "One short sentence about the sea", reward: money("1000000", 10), payout: money("1000000", 10), deposit: money("0", 0), networkFee: money("5000", 0) },
   };
 }
 
@@ -19,9 +20,10 @@ function wallet(state: { held: { task: string; canSubmit: boolean } | null; pend
     calls.push(method);
     if (method === "overview") return { ok: true as const, result: { agents: [{ id: "a1", name: "My assistant", earn: { heldChosenJob: state.held !== null, ...(state.earn ?? {}) } }] } };
     if (method === "work.pending") return { ok: true as const, result: state.pending };
-    if (method === "work.list") return { ok: true as const, result: { jobs: [], next: null, held: state.held && { ...state.held, cleanup: false, ownerDecision: false } } };
+    if (method === "work.list") return { ok: true as const, result: { jobs: [], next: null, held: state.held && { claimId: "work_claim", roomResult: true, ...state.held, cleanup: false, ownerDecision: false } } };
     if (method === "work.quote") {
       const made = quote(`work_submit_${next++}`, "submit", (params as { task: string }).task);
+      Object.assign(made.job, state.held);
       state.pending.push(made);
       return { ok: true as const, result: made };
     }
@@ -31,6 +33,18 @@ function wallet(state: { held: { task: string; canSubmit: boolean } | null; pend
 }
 
 describe("a room result that is ready asks for its Submit card by itself (rt14-a bug 1)", () => {
+  it("pins the watched result when the wallet can check the saved hash", async () => {
+    const held = { task: "task1", canSubmit: true, resultHash: "a".repeat(64) };
+    const { call } = wallet({ held, pending: [] });
+    const watch = createRoomResultWatch({ cards: new ChatCards(), answers: new WorkAnswers(), call: async (method, params) =>
+      method === "overview" ? { ok: true, result: { capabilities: ["own-delivery-v2"], agents: [{ id: "a1", earn: { heldChosenJob: true } }] } }
+        : call(method, params) });
+    try {
+      await watch.check();
+      expect(call).toHaveBeenCalledWith("work.quote", { agentId: "a1", task: "task1", action: "submit", expectedResultHash: held.resultHash });
+    } finally { watch.dispose(); }
+  });
+
   it("asks for the submit quote once the held job can be submitted, in the chat that took the job", async () => {
     const state = { held: { task: "task1", canSubmit: false }, pending: [quote("work_claim", "claim")] };
     const { call, calls } = wallet(state);
@@ -51,7 +65,7 @@ describe("a room result that is ready asks for its Submit card by itself (rt14-a
     expect(state.pending.map(q => q.action)).toEqual(["submit"]);
     expect(cards.sessionOf("work_submit_0")).toBe("chat-1");
     // The agent's next list says the card waits.
-    expect(answers.report("a1")).toEqual([expect.objectContaining({ card: "Submit room result: One short sentence about the sea", outcome: "waiting" })]);
+    expect(answers.report("a1")).toEqual([expect.objectContaining({ card: "Submit result: One short sentence about the sea", outcome: "waiting" })]);
     // A second look while the card waits asks for nothing more.
     clock += ROOM_RESULT_GAP_MS;
     await watch.check();
@@ -66,7 +80,7 @@ describe("a room result that is ready asks for its Submit card by itself (rt14-a
     const cards = new ChatCards();
     const chat = notingChatCards({ role: "agent", agentId: "a1", close: () => {}, call: (async () => quote("work_claim", "claim")) as never }, "chat-1", cards);
     await chat.call("work.quote", { agentId: "a1", task: "task1", action: "claim" } as never);
-    expect(cards.sessionOfJob("task1")).toBe("chat-1");
+    expect(cards.sessionOfJob("task1", "a1", "work_claim")).toBe("chat-1");
     const watch = createRoomResultWatch({ call, cards, answers: new WorkAnswers(), everyMs: 60_000 });
     await watch.check();
     expect(cards.sessionOf("work_submit_0")).toBe("chat-1");
@@ -336,102 +350,79 @@ describe("a room result that is ready asks for its Submit card by itself (rt14-a
   });
 });
 
-describe("renewing a visible Submit", () => {
+describe("a Submit price waits for a person", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it("uses a card the panel saw during a failed first look and refuses an already expired replacement", async () => {
-    const old = quote("work_seen", "submit");
-    const state = { held: { task: "task1", canSubmit: true }, pending: [] as ReturnType<typeof quote>[] };
-    const base = wallet(state);
-    const madeCards = new Map();
+  it("dismisses a Submit without asking again for that claim and result", async () => {
+    const held = { task: "task1", canSubmit: true, resultHash: "ab".repeat(32) };
+    const card = quote("work_dismiss", "submit");
+    Object.assign(card.job, held);
+    const state = { held, pending: [card] };
+    const { call, calls } = wallet(state);
     const answers = new WorkAnswers();
-    let attempts = 0;
-    const watch = createRoomResultWatch({ cards: new ChatCards(), answers, madeCards,
-      call: async (method, params) => {
-        if (method === "work.quote" && ++attempts === 1) return { ok: true, result: old };
-        return base.call(method, params);
-      },
-    });
+    vi.spyOn(workAnswers, "answered").mockImplementation(answers.answered.bind(answers));
+    const prices = new WorkPrices();
+    prices.note(card as unknown as import("../../vendor/agenc-wallet/types.js").WorkerQuote);
+    const watch = createRoomResultWatch({ cards: new ChatCards(), answers, call, madeCards: new Map() });
     try {
-      base.call.mockRejectedValueOnce(new Error("offline"));
       await watch.check();
-      noteSubmitCard(old, madeCards);
-      watch.showSubmits([old.id]);
-      await vi.advanceTimersByTimeAsync(300_000);
-      expect(attempts).toBe(1);
-      expect(answers.report("a1")).toEqual([]);
-      await vi.advanceTimersByTimeAsync(20_000);
-      expect(attempts).toBe(2);
-      expect(answers.report("a1")).toMatchObject([{ outcome: "waiting" }]);
-      expect(base.calls).not.toContain("work.decide");
+      state.pending = [];
+      vi.setSystemTime(card.expiresAt);
+      expect(prices.dismiss(card.id).ok).toBe(true);
+      await watch.check();
+      await vi.advanceTimersByTimeAsync(ROOM_RESULT_SLOW_MS * 2);
+      expect(calls).not.toContain("work.quote");
+      expect(calls).not.toContain("work.decide");
+      expect(state.held.canSubmit).toBe(true);
     } finally { watch.dispose(); }
   });
 
-  it.each(["overview", "work.pending", "work.list", "work.quote"])("waits for the wallet pause on %s and renews once in the same chat", async failed => {
-    const old = quote("work_old", "submit");
-    const state = { held: { task: "task1", canSubmit: true }, pending: [old] };
+  it.each(["watch", "panel", "queue"] as const)("never quotes a lapsed %s card on a timer or event", async source => {
+    const old = quote("work_seen", "submit");
+    const state = { held: { task: "task1", canSubmit: true }, pending: source === "queue" ? [old] : [] };
+    const { call, calls } = wallet(state);
+    const madeCards = new Map();
+    const watch = createRoomResultWatch({ cards: new ChatCards(), answers: new WorkAnswers(), call, madeCards });
+    try {
+      if (source === "panel") {
+        call.mockRejectedValueOnce(new Error("offline"));
+        await watch.check();
+        noteSubmitCard(old, madeCards);
+      } else await watch.check();
+      state.pending = [];
+      calls.length = 0;
+      await vi.advanceTimersByTimeAsync(301_000);
+      watch.onEvent({ type: "overview" });
+      await vi.advanceTimersByTimeAsync(ROOM_RESULT_SLOW_MS * 2);
+      await watch.check();
+      expect(calls).not.toContain("work.quote");
+      expect(calls).not.toContain("work.decide");
+    } finally { watch.dispose(); }
+  });
+
+  it.each(["overview", "work.pending", "work.list", "work.quote"])("waits for the wallet pause on %s before the first card", async failed => {
+    const state = { held: { task: "task1", canSubmit: true }, pending: [] as ReturnType<typeof quote>[] };
     const base = wallet(state);
-    const cards = new ChatCards();
-    cards.note(old.id, "room-chat");
-    const answers = new WorkAnswers();
     let refused = false;
     const call = vi.fn(async (method: string, params: unknown) => {
-      if (!refused && Date.now() >= old.expiresAt && method === failed) {
+      if (!refused && method === failed) {
         refused = true;
         return { ok: false as const, error: { code: "NETWORK", status: 429, retryAt: Date.now() + 63_000 } };
       }
       return base.call(method, params);
     });
-    const watch = createRoomResultWatch({ call, cards, answers, madeCards: new Map() });
+    const watch = createRoomResultWatch({ call, cards: new ChatCards(), answers: new WorkAnswers(), madeCards: new Map() });
     try {
       await watch.check();
-      watch.showSubmits([old.id]);
-      await vi.advanceTimersByTimeAsync(299_999);
-      expect(call).toHaveBeenCalledTimes(2);
-      state.pending = [];
-      await vi.advanceTimersByTimeAsync(1);
       expect(refused).toBe(true);
       const tries = call.mock.calls.length;
-      watch.onEvent({ type: "approval", approvalId: old.id });
+      watch.onEvent({ type: "overview" });
       await vi.advanceTimersByTimeAsync(62_999);
       expect(call).toHaveBeenCalledTimes(tries);
       await vi.advanceTimersByTimeAsync(1);
       expect(state.pending).toHaveLength(1);
-      expect(state.pending[0]!.expiresAt).toBeGreaterThan(Date.now());
-      expect(cards.sessionOf(state.pending[0]!.id)).toBe("room-chat");
       expect(base.calls.filter(m => m === "work.quote")).toHaveLength(1);
-      expect(base.calls).not.toContain("work.decide");
-    } finally { watch.dispose(); }
-  });
-
-  it("backs off repeated failures and cancels early retries while the card is hidden", async () => {
-    const old = quote("work_old", "submit");
-    const state = { held: { task: "task1", canSubmit: true }, pending: [old] };
-    const base = wallet(state);
-    const attempts: number[] = [];
-    const watch = createRoomResultWatch({ cards: new ChatCards(), answers: new WorkAnswers(), madeCards: new Map(),
-      call: async (method, params) => {
-        if (method === "overview" && Date.now() >= old.expiresAt) {
-          attempts.push(Date.now() - old.expiresAt);
-          if (attempts.length <= 2) throw new Error("offline");
-        }
-        return base.call(method, params);
-      },
-    });
-    try {
-      await watch.check();
-      watch.showSubmits([old.id]);
-      await vi.advanceTimersByTimeAsync(359_999);
-      expect(attempts).toEqual([0, 20_000]);
-      watch.showSubmits([]);
-      await vi.advanceTimersByTimeAsync(120_000);
-      expect(attempts).toHaveLength(2);
-      watch.showSubmits([old.id]);
-      await vi.advanceTimersByTimeAsync(1_000);
-      // Even if pending still returns the old id, it is expired.
-      expect(base.calls.filter(m => m === "work.quote")).toHaveLength(1);
-      expect(base.calls).not.toContain("work.decide");
     } finally { watch.dispose(); }
   });
 
@@ -441,18 +432,18 @@ describe("renewing a visible Submit", () => {
     const watch = createRoomResultWatch({ call: base.call, cards: new ChatCards(), answers: new WorkAnswers(), madeCards: new Map() });
     try {
       await watch.check();
-      watch.showSubmits(["work_unknown"]);
       base.call.mockRejectedValueOnce(new Error("offline"));
       await vi.advanceTimersByTimeAsync(301_000);
       expect(base.call).toHaveBeenCalledTimes(3);
       await vi.advanceTimersByTimeAsync(ROOM_RESULT_SLOW_MS - 1);
       expect(base.call).toHaveBeenCalledTimes(3);
       await vi.advanceTimersByTimeAsync(1);
-      expect(base.calls.filter(m => m === "work.quote")).toHaveLength(1);
+      expect(base.calls).toContain("work.list");
+      expect(base.calls).not.toContain("work.quote");
     } finally { watch.dispose(); }
   });
 
-  it("renews after the held read budget without refilling it or repeating a decline", async () => {
+  it("does not refill the held read budget or renew the price after it", async () => {
     const state = { held: { task: "task1", canSubmit: false }, pending: [] as ReturnType<typeof quote>[] };
     const { call, calls } = wallet(state);
     const answers = new WorkAnswers();
@@ -463,17 +454,10 @@ describe("renewing a visible Submit", () => {
       state.held.canSubmit = true;
       state.pending = [quote("work_own", "submit")];
       await watch.check();
-      watch.showSubmits(["work_own"]);
       state.pending = [];
-      await vi.advanceTimersByTimeAsync(300_000);
-      expect(calls.filter(m => m === "work.quote")).toHaveLength(1);
-      const fresh = state.pending[0]!;
-      watch.showSubmits([fresh.id]);
-      answers.answered(fresh.id, false);
-      state.pending = [];
-      await vi.advanceTimersByTimeAsync(301_000);
+      await vi.advanceTimersByTimeAsync(601_000);
       expect(calls.filter(m => m === "work.list")).toHaveLength(ROOM_RESULT_READS + 1);
-      expect(calls.filter(m => m === "work.quote")).toHaveLength(1);
+      expect(calls).not.toContain("work.quote");
     } finally { watch.dispose(); }
   });
 });
@@ -643,4 +627,40 @@ describe("money review 14: the next held job after a claim that ended, and event
       watch.dispose();
     } finally { vi.useRealTimers(); }
   });
+});
+
+it("routes a contest result only to the chat that took this agent's claim", async () => {
+  const cards = new ChatCards();
+  const claims = ["a1", "a2"].map(agentId => ({ ...quote("work_" + agentId, "claim"), agentId }));
+  for (const q of claims) {
+    await notingChatCards({ role: "agent", agentId: q.agentId, close() {}, call: (async () => q) as never }, q.agentId, cards)
+      .call("work.quote", { agentId: q.agentId, action: "claim", task: "task1" });
+  }
+  const state = { held: { task: "task1", claimId: "work_a1", canSubmit: true, roomResult: true }, pending: [] as ReturnType<typeof quote>[] };
+  const { call } = wallet(state);
+  const watch = createRoomResultWatch({ cards, answers: new WorkAnswers(), call: async (method, params) => {
+    if (method === "work.quote") return { ok: true, result: { ...quote("work_new", "submit"), job: { ...state.held } } };
+    return call(method, params);
+  } });
+  try {
+    await watch.check();
+    expect(cards.sessionOf("work_new")).toBe("a1");
+  } finally { watch.dispose(); }
+});
+
+it("never maps a Jobs card or a later claim on the same task to an earlier chat", async () => {
+  const cards = new ChatCards();
+  const pending = { ...quote("work_personal", "submit"), job: { ...quote("work_personal", "submit").job, ownDeliveryText: "Private", jobsOnly: true } };
+  const client = notingChatCards({ role: "agent", agentId: "a1", close() {}, call: (async () => quote("work_old", "claim")) as never }, "original", cards);
+  await client.call("work.quote", { agentId: "a1", action: "claim", task: "task1" });
+  const state = { held: { task: "task1", canSubmit: true, claimId: "work_other", roomResult: true }, pending: [pending] as ReturnType<typeof quote>[] };
+  const { call } = wallet(state);
+  const watch = createRoomResultWatch({ cards, answers: new WorkAnswers(), call });
+  try {
+    await watch.check();
+    expect.soft(cards.sessionOf(pending.id)).toBeUndefined();
+    state.pending = [];
+    await watch.check();
+    expect(cards.sessionOf("work_submit_0")).toBeUndefined();
+  } finally { watch.dispose(); }
 });

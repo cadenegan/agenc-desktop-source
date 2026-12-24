@@ -24,7 +24,7 @@ writeFileSync(join(root, "userdata", "first-run.json"), JSON.stringify({ schemaV
 const project = join(process.env.E2E_PROJECT_ROOT ?? join(repo, "tmp"), `e2e-rollback-${Date.now().toString(36)}`);
 mkdirSync(project, { recursive: true });
 writeFileSync(join(project, "README.md"), "# A test project\n");
-copyFileSync(join(repo, "build", "icons", "icon_128.png"), join(project, "logo.png"));
+copyFileSync(join(repo, "build", "icons", "128x128.png"), join(project, "logo.png"));
 const stub = join(root, "agenc-stub");
 writeFileSync(stub, "#!/bin/sh\necho 'AgenC Core is not part of this test' >&2\nexit 1\n");
 chmodSync(stub, 0o755);
@@ -36,11 +36,11 @@ const env = {
   PATH: `${process.env.HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin`,
   AGENC_HOME: join(root, "agenc-home"), AGENC_BIN: stub,
   AGENC_DESKTOP_OUTSIDE_AGENTS: "1", AGENC_DESKTOP_TIMELINE: process.env.E2E_TIMELINE ?? "1",
-  ELECTRON_DISABLE_SANDBOX: "1", ELECTRON_OZONE_PLATFORM_HINT: "headless",
+  ELECTRON_DISABLE_SANDBOX: "1",
 };
 const electron = join(repo, "node_modules", "electron", "dist", "electron");
 const port = 9400 + Math.floor(Math.random() * 400);
-const child = spawn(electron, [repo, `--user-data-dir=${join(root, "userdata")}`, `--remote-debugging-port=${port}`, "--window-size=1440,960"],
+const child = spawn(electron, [repo, `--user-data-dir=${join(root, "userdata")}`, `--remote-debugging-port=${port}`, "--ozone-platform=headless", "--ozone-override-screen-size=1600,1200", "--window-size=1440,960"],
   { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
 let mainLog = "";
 child.stdout.on("data", d => { mainLog += d; });

@@ -1,6 +1,6 @@
 import { readDeliveryPart, verifyFileBytes } from "./readDeliveryPart.js";
 import { useEffect, useRef, useState } from "react";
-import type { JobView } from "../../../../vendor/agenc-wallet/types.js";
+import type { JobResult, JobView } from "../../../../vendor/agenc-wallet/types.js";
 import {
   stageInputSelection,
   type OutputAgreement,
@@ -20,6 +20,7 @@ import { ChildShareConsent } from "./ChildHireCard.js";
 import type { ChildShareBinding } from "../../../../vendor/agenc-wallet/child-hire.js";
 import type { DeliveryFile } from "../../../../vendor/agenc-wallet/delivery-files.js";
 import { ActionError, useAction } from "./parts.js";
+import { SaveReadFile, type ReadFile } from "./SaveReadFile.js";
 import { DeliveryText } from "./DeliveryText.js";
 
 export function PurchaseFiles({
@@ -27,6 +28,7 @@ export function PurchaseFiles({
   criteria,
   recipient,
   onStage,
+  onSelection,
   posting = false,
   outputs,
 }: {
@@ -39,6 +41,7 @@ export function PurchaseFiles({
   outputs?: OutputAgreement | null;
   /** The approved files' commitment, or undefined once the card lists other files or none. */
   onStage: (stage: PrivateRequirement | undefined) => void;
+  onSelection?: (selected: boolean) => void;
 }) {
   // A staging that answers after this card left the form is dropped: the form no longer lists its files.
   const shown = useRef(false);
@@ -78,7 +81,7 @@ export function PurchaseFiles({
       posting={posting}
       processing={processing ?? "Unavailable"}
       recipient={recipient}
-      onSelection={() => { selection.current++; onStage(undefined); }}
+      onSelection={selected => { selection.current++; onStage(undefined); onSelection?.(selected); }}
       onApprove={async (files, to, allowed) => {
         if (outputs === null) throw new Error("Check the required file names.");
         const chosen = selection.current;
@@ -266,12 +269,22 @@ function SupplierShare({ job, grant }: { job: JobView; grant: RecipientGrantPrev
   );
 }
 
+/**
+ * Whether this job's delivery is private: the job's own public terms say its brief held private inputs, so the
+ * delivery is read with Collect, never from the delivery store. The wallet gives no sign that one was collected
+ * already, so a private delivery keeps its button.
+ */
+export function hasPrivateDelivery(job: Pick<JobView, "task" | "terms">, features: readonly string[]): boolean {
+  return features.includes("private-job-inputs") && !!job.task && !!job.terms?.admission?.privateInputs;
+}
+
 /** The buyer collects the private delivery the wallet verified, before and after payment. */
-export function CollectedDelivery({ job, refresh }: { job: JobView; refresh: () => void }) {
+export function CollectedDelivery({ job, refresh, onRead }: {
+  job: JobView; refresh: () => void; onRead?: (delivery: JobResult) => void;
+}) {
   const [result, setResult] = useState<{ text: string; files: DeliveryFile[]; hash: string }>();
-  const [file, setFile] = useState<{ name: string; url: string }>();
+  const [file, setFile] = useState<ReadFile>();
   const action = useAction(refresh);
-  useEffect(() => () => { if (file) URL.revokeObjectURL(file.url); }, [file]);
   const paid = job.status === "paid";
   return (
     <section aria-label="Private delivery">
@@ -282,6 +295,7 @@ export function CollectedDelivery({ job, refresh }: { job: JobView; refresh: () 
           if (!collected.verified || (job.result?.hash && collected.hash !== job.result.hash))
             throw new Error("The delivery changed. Collect it again.");
           setResult(collected);
+          onRead?.({ ...collected, uri: null });
         })}>
         {paid ? "Collect paid private delivery" : "Collect private delivery"}
       </button>
@@ -296,7 +310,7 @@ export function CollectedDelivery({ job, refresh }: { job: JobView; refresh: () 
                   onClick={() => void action.run(async () => {
                     const { data } = await readEvidence(job, f.name);
                     await verifyFileBytes(data, f);
-                    setFile({ name: f.name, url: URL.createObjectURL(new Blob([data])) });
+                    setFile({ name: f.name, bytes: data });
                   })}>
                   Read {f.name}
                 </button>{" "}
@@ -306,7 +320,7 @@ export function CollectedDelivery({ job, refresh }: { job: JobView; refresh: () 
           </ul>
         </>
       )}
-      {file && <a href={file.url} download={file.name}>Save verified {file.name}</a>}
+      {file && <SaveReadFile key={file.name} file={file} />}
       <ActionError error={action.error} detail={action.detail} />
     </section>
   );
@@ -343,10 +357,12 @@ async function readEvidence(job: JobView, part: string, expected?: string, limit
 const PREVIEW_BYTES = 24 * 1024;
 
 export function BuyerEvidence({
+  literal = false,
   job,
   refresh,
 }: {
   job: JobView;
+  literal?: boolean;
   refresh: () => void;
 }) {
   const [evidence, setEvidence] = useState<{
@@ -355,19 +371,13 @@ export function BuyerEvidence({
     files: readonly DeliveryFile[];
     previews?: ReadonlyMap<string, string>;
   }>();
-  const [file, setFile] = useState<{ name: string; url: string }>();
+  const [file, setFile] = useState<ReadFile>();
   const action = useAction(refresh);
   const shown = useRef(false);
   useEffect(() => {
     shown.current = true;
     return () => { shown.current = false; };
   }, []);
-  useEffect(
-    () => () => {
-      if (file) URL.revokeObjectURL(file.url);
-    },
-    [file],
-  );
   return (
     <section>
       <button
@@ -378,7 +388,7 @@ export function BuyerEvidence({
             setEvidence(undefined);
             setFile(undefined);
             const { data, manifest } = await readEvidence(job, "text");
-            const inspected = { text: new TextDecoder().decode(data), manifest, files: job.result?.files ?? [] };
+            const inspected = { text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(data), manifest, files: job.result?.files ?? [] };
             setEvidence(inspected);
             // Read only on Inspect, in sequence. Never follow a link from the message or interpret file markup.
             const previews = new Map<string, string>();
@@ -389,7 +399,7 @@ export function BuyerEvidence({
               const { data: bytes } = await readEvidence(job, f.name, manifest, f.bytes);
               await verifyFileBytes(bytes, f);
               if (bytes.includes(0)) continue;
-              const preview = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+              const preview = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
               if (!preview.trim()) continue;
               previews.set(f.name, preview);
               setEvidence({ ...inspected, previews: new Map(previews) });
@@ -402,6 +412,7 @@ export function BuyerEvidence({
       {evidence && (
         <DeliveryManifest
           text={evidence.text}
+          literal={literal}
           files={evidence.files}
           previews={evidence.previews}
           repairs={[]}
@@ -411,18 +422,11 @@ export function BuyerEvidence({
           onRead={async (f) => {
             const { data } = await readEvidence(job, f.name, evidence.manifest);
             await verifyFileBytes(data, f);
-            setFile({
-              name: f.name,
-              url: URL.createObjectURL(new Blob([data])),
-            });
+            setFile({ name: f.name, bytes: data });
           }}
         />
       )}
-      {file && (
-        <a href={file.url} download={file.name}>
-          Save verified {file.name}
-        </a>
-      )}
+      {file && <SaveReadFile key={file.name} file={file} />}
       <ActionError error={action.error} detail={action.detail} />
     </section>
   );

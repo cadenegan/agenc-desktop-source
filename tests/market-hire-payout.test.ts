@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
+import { outputAgreementCriterion } from "../src/vendor/agenc-wallet/job-exchange.js";
 import { ApprovalCard } from "../src/renderer/src/components/market/parts.js";
 import { matchesDisplayedHire } from "../src/renderer/src/components/market/displayedHire.js";
 import type { ApprovalView, ServiceView } from "../src/vendor/agenc-wallet/types.js";
@@ -20,8 +21,26 @@ const approval: ApprovalView = { kind: "hire", agentName: "Buyer", id: "quote1",
 
 it.each([false, true])("shows the exact hire and both possible payouts with compact=%s", compact => {
   const html = renderToStaticMarkup(createElement(ApprovalCard, { approval, compact, onDecide: async () => {} }));
-  for (const value of ["Listing version", "14", "data-lamports=\"3000999\"", operator, "1.23%", "0.000036912 SOL",
-    "Maximum marketplace fee (5%)", "0.000150049 SOL", "0.002814038 SOL", "0.00285095 SOL", "The operator receives zero"]) expect(html).toContain(value);
+  for (const value of ["Listing version 14", "data-lamports=\"3000999\"", operator, "1.23%", "0.000036912 SOL",
+    "Marketplace share, at most (5%)", "0.000150049 SOL", "0.002814038 SOL", "0.00285095 SOL", "If the operator cannot be paid, the seller keeps at least"]) expect(html).toContain(value);
+  // In the open: the operator's part of the price. The rest stands behind Details.
+  const open = html.replace(/<details[\s\S]*?<\/details>/g, "");
+  expect(open).toContain("Operator share, 1.23% of the price</dt>");
+  expect(open).not.toMatch(/Listing version|Seller keeps|7woYe/i);
+});
+
+it("reserves file terms for agreed files and keeps the floating card to one short warning", () => {
+  const criterion = outputAgreementCriterion({ requiredFiles: ["notes.txt"], allowTextOnly: false });
+  const card = (acceptance: string[], compact: boolean) => renderToStaticMarkup(createElement(ApprovalCard, {
+    approval: { ...approval, acceptance }, compact, onDecide: async () => {},
+  }));
+  for (const compact of [false, true]) {
+    expect(card(["Edit this."], compact)).not.toMatch(/Change requests|Keep the app open|automatic requests/i);
+  }
+  expect(card([criterion], false)).toContain("Change requests");
+  const toast = card([criterion], true);
+  expect(toast).not.toMatch(/Change requests|Keep the app open/);
+  expect(toast).toContain("Up to 2 requests. Auto requests may cost fees.");
 });
 
 it("compares the selected catalog row with the quote before confirmation", () => {
@@ -29,5 +48,17 @@ it("compares the selected catalog row with the quote before confirmation", () =>
   for (const changed of [{ listingVersion: "15" }, { operator: null }, { operatorFeeBps: 124 }, { price: money("3000998") },
     { proceeds: { operatorFee: money("0"), sellerNet: money("3000000") } }]) {
     expect(matchesDisplayedHire({ ...service, ...changed }, approval)).toBe(false);
+  }
+});
+
+it("checks exact USDC units and decimals even if the old price field did not change", async () => {
+  const { USDC_MINT } = await import("../src/vendor/agenc-wallet/format.js");
+  const token = { ...price, mint: USDC_MINT, decimals: 6, units: price.lamports };
+  const row = { ...service, price: token };
+  const order = { ...approval, service: row, price: token };
+  expect(matchesDisplayedHire(row, order)).toBe(true);
+  for (const changed of [{ ...token, units: "3000998" }, { ...token, decimals: 9 }]) {
+    expect(matchesDisplayedHire(row, { ...order, price: changed })).toBe(false);
+    expect(matchesDisplayedHire(row, { ...order, service: { ...row, price: changed } })).toBe(false);
   }
 });

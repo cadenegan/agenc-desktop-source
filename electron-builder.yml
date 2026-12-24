@@ -24,6 +24,7 @@ files:
   # What each vite build bundled, read by scripts/write-legal-notices.mjs; not needed at run time.
   - "!out/*/bundled-packages.json"
   - "!out/main/outside-agents/**"
+  - "!out/agenc-web/**"
 
 # node-pty is native and runs a helper binary: both have to sit on disk as
 # real files, which they cannot inside the asar archive.
@@ -31,7 +32,7 @@ asarUnpack:
   - "**/node_modules/node-pty/**"
 
 # The stdio bridge an outside agent's CLI (Claude Code, Codex) starts to reach
-# Market. Plain Node, run by the app's own binary as Node.
+# Market. Plain Node, run on the bundled Core's Node (outsideAgents/bridgeRuntime.ts).
 extraResources:
   - from: out/main/outside-agents
     to: outside-agents
@@ -54,6 +55,9 @@ linux:
   description: >-
     Work with AI agents to edit code, run commands, manage projects and use plugins.
     Connect your preferred model provider or run supported models locally.
+  extraResources:
+    - from: out/agenc-web
+      to: agenc-web
   extraFiles:
     - from: LICENSE
       to: LICENSE.agenc.txt
@@ -63,18 +67,21 @@ linux:
     - target: deb
       arch: [x64]
   desktop:
-    Name: AgenC
-    GenericName: AI workspace
-    Keywords: AI;Code;Development;Agents;
-    Categories: Development;Utility;
+    entry:
+      Name: AgenC
+      GenericName: AI workspace
+      Keywords: AI;Code;Development;Agents;
+      Categories: Development;Utility;
 
 deb:
   afterInstall: build/after-install.sh
-  # electron-builder's own after-remove, and the AppArmor profile's removal.
+  # Remove the command and the AppArmor profile.
   afterRemove: build/after-remove.sh
   # Standard metadata belongs in /usr/share, outside the Electron application.
   # Keep the Debian package/executable identity stable for existing installs.
   fpm:
+    # Only the shell command goes through the launcher. AppArmor and the desktop entry use Electron.
+    - build/linux/agenc-desktop-launcher=/opt/AgenC/agenc-desktop-launcher
     - build/linux/ai.tetsuo.agenc.desktop.metainfo.xml=/usr/share/metainfo/ai.tetsuo.agenc.desktop.metainfo.xml
     - LICENSE=/usr/share/doc/agenc-desktop/copyright
     # In-app updates (src/main/debPackageUpdater.ts): the root helper that pkexec runs to
@@ -101,6 +108,8 @@ deb:
     - libdrm2
     - libatomic1
   # Desktop reads the Antigravity login with secret-tool (hostLogin/agy.ts); without it that row says to install it.
+  # No new recommended package here: the update helper of 0.1.41 and older lets apt fetch it, and without a network for
+  # that the whole update stops. Bubblewrap is one, so the install script on get.agenc.ag has to bring it.
   recommends:
     - libsecret-tools
 

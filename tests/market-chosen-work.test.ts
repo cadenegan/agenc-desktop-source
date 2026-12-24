@@ -2,7 +2,9 @@ import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { installMiniDom, MiniEvent } from "./helpers/mini-dom.js";
-import type { AgentView, WorkerQuote } from "../src/vendor/agenc-wallet/types.js";
+import type { AgentView, JobView, WorkerQuote } from "../src/vendor/agenc-wallet/types.js";
+import { keepOpenJobs, resetOpenJobsMemoryForTest, type KeptWorkPage } from "../src/renderer/src/components/market/openJobsMemory.js";
+import { emptyOpenJobsLine } from "../src/renderer/src/components/market/workPages.js";
 import { marketWaitingCount } from "../src/renderer/src/market.js";
 import { MarketApprovalToast } from "../src/renderer/src/components/market/MarketApprovalToast.js";
 import { MarketWorkerJobs, WorkApproval } from "../src/renderer/src/components/market/MarketWorkerJobs.js";
@@ -29,7 +31,7 @@ it("shows a chosen quote in the sidebar and app-wide card and directs the owner 
 });
 it("shows the same contest recipients, deadline, contingent payout, cost threshold and full brief in both surfaces", () => {
   const card = renderToStaticMarkup(createElement(WorkApproval, { quote, name: "Agent", refresh() {}, onNotice() {} }));
-  for (const words of ["treasury-address", "Winner selection ends", "Prize after fees if selected", "last call can cost more",
+  for (const words of ["treasury-address", "Winner selection ends", "Prize after fees if selected", "its last step can go a little over",
     "worker-address to Network", "Your agent to Network", 'data-lamports="-5000"', "Full description", "Final criterion", "Complete verified payload"]) expect(card).toContain(words);
   const chat = workForChat(quote.job);
   // The parties are named, never given as raw addresses (rt11-b).
@@ -38,13 +40,19 @@ it("shows the same contest recipients, deadline, contingent payout, cost thresho
     selection_deadline: new Date(1800172800000).toISOString() });
   // Agents get dollars only (real test 6 B 3).
   expect(JSON.stringify(chat)).not.toMatch(/lamports/);
-  expect(chat.settlement).toMatch(/no-show pays the treasury/);
+  expect(chat.settlement).toMatch(/Without a delivery it goes to the treasury/);
   expect(chat.model_cost_terms).toMatch(/can cost more/);
   expect(chat).not.toHaveProperty("release_deposit_goes_to");
   expect(card).not.toContain("Deposit return window ends");
 });
+it("tells a chat that the offline room cannot do a job before it proposes the claim", () => {
+  const offlineBlocker = "The room is offline and cannot publish a GitHub pull request.";
+  expect(workForChat({ ...quote.job, offlineBlocker })).toMatchObject({ task: "task", room_limit: offlineBlocker });
+  expect(workQuoteForChat({ ...quote, job: { ...quote.job, offlineBlocker } })).toMatchObject({ job: { room_limit: offlineBlocker } });
+  for (const known of [undefined, null]) expect(workForChat({ ...quote.job, offlineBlocker: known })).not.toHaveProperty("room_limit");
+});
 it("explains when the connected service lacks the picker", () => {
-  expect(renderToStaticMarkup(createElement(MarketWorkerJobs, { agents: [], supported: false, refresh() {} }))).toContain("updated wallet");
+  expect(renderToStaticMarkup(createElement(MarketWorkerJobs, { agents: [], supported: false, refresh() {} }))).toContain("Choosing work needs a Market update.");
 });
 
 it("names the open jobs list and options and lets the keyboard change agents or cancel", async () => {
@@ -104,6 +112,119 @@ it("names the open jobs list and options and lets the keyboard change agents or 
   }
 });
 
+it("keeps the agent chosen for open jobs on the way through other lists and chats, and falls back when it is gone", async () => {
+  const { window, document } = installMiniDom();
+  window.agenc = { timeline: true, platform: "darwin" };
+  vi.stubGlobal("getComputedStyle", (node: Element) => {
+    Object.assign(node, { offsetTop: 0, offsetLeft: 0 });
+    return { width: "200px", height: "64px" };
+  });
+  const { createRoot } = await import("react-dom/client");
+  const agent = (name: string, retired = false) => ({ id: name, name, address: name, balance: small, earn: { enabled: false, retired } } as AgentView);
+  const all = [agent("Writer"), agent("Editor"), agent("Reader")];
+  resetOpenJobsMemoryForTest();
+  // Every visit is a new mount: another list or a chat takes this part off the page.
+  const visit = async (agents: AgentView[], choose?: string) => {
+    const root = createRoot(document.body.appendChild(document.createElement("div")) as unknown as Element);
+    await act(async () => root.render(createElement(MarketWorkerJobs, { supported: true, agents, refresh() {} })));
+    const trigger = document.querySelector('[role="combobox"][aria-label="Agent for open jobs"]')!;
+    if (choose) {
+      await act(async () => { trigger.dispatchEvent(new MiniEvent("click")); });
+      const option = document.querySelectorAll('[role="option"]').find(o => o.getAttribute("aria-label") === choose)!;
+      await act(async () => { option.dispatchEvent(new MiniEvent("click")); });
+    }
+    const shown = trigger.textContent;
+    await act(async () => root.unmount());
+    return shown;
+  };
+  try {
+    expect(await visit(all)).toContain("Writer");
+    expect(await visit(all, "Editor")).toContain("Editor");
+    expect(await visit(all)).toContain("Editor");
+    // The order in which the wallet names the agents does not matter.
+    expect(await visit([all[2]!, all[1]!, all[0]!])).toContain("Editor");
+    expect(await visit([all[0]!, all[2]!])).toContain("Writer");
+    expect(await visit([all[0]!, agent("Editor", true), all[2]!])).toContain("Writer");
+    expect(await visit(all, "Reader")).toContain("Reader");
+    expect(await visit(all)).toContain("Reader");
+  } finally {
+    resetOpenJobsMemoryForTest();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps a pending setup and its refusal with the agent that requested it", async () => {
+  const { window, document } = installMiniDom();
+  const first = Promise.withResolvers<unknown>();
+  const calls: string[] = [];
+  window.agenc = { timeline: true, marketCall: async (method: string, params: { agentId: string }) => {
+    if (method !== "work.setupRequest") throw Error(method);
+    calls.push(params.agentId);
+    return calls.length === 1 ? first.promise : { ok: true, result: null };
+  } };
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.body.appendChild(document.createElement("div")) as unknown as Element);
+  const agents = ["Writer", "Editor"].map(id => ({ id, name: id, address: id, balance: small, earn: { enabled: false } } as AgentView));
+  const draw = (start: number) => act(async () => root.render(createElement(MarketWorkerJobs, {
+    supported: true, agents: agents.slice(start), refresh() {},
+  })));
+  const setup = () => document.querySelectorAll("button").find(b => b.textContent === "Set up to take work")!;
+  resetOpenJobsMemoryForTest();
+  try {
+    await draw(0);
+    await act(async () => { setup().dispatchEvent(new MiniEvent("click")); });
+    await draw(1);
+    expect(setup().hasAttribute("disabled")).toBe(false);
+    await act(async () => { first.resolve({ ok: false, error: { code: "NOT_ALLOWED", message: "Writer cannot start." } }); });
+    expect(document.body.textContent).not.toContain("Writer cannot start.");
+    await act(async () => { setup().dispatchEvent(new MiniEvent("click")); });
+    expect(calls).toEqual(["Writer", "Editor"]);
+  } finally {
+    await act(async () => root.unmount());
+    resetOpenJobsMemoryForTest();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("leaves a job out of the kept list once this person's agent has taken it, until it is given back", async () => {
+  const { window, document } = installMiniDom();
+  window.agenc = { timeline: true, platform: "darwin" };
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.body.appendChild(document.createElement("div")) as unknown as Element);
+  const agent = (id: string) => ({ id, name: id, address: `${id}-address`, balance: small, balanceKnown: true,
+    earn: { enabled: true, retired: false, chooseOpenJobs: true } } as unknown as AgentView);
+  const row = (task: string, contest: boolean) => ({ ...quote.job, task, title: `Job ${task}`, contest });
+  const page = { jobs: [row("single", false), row("contest", true), row("other", false)], next: null, held: null };
+  const taken = (task: string, status: string, agentId = "writer") => ({ id: `earn_${agentId}_${task}`, role: "working", agentId, task, status } as JobView);
+  resetOpenJobsMemoryForTest();
+  for (const id of ["writer", "editor"])
+    keepOpenJobs(agent(id), { page: page as unknown as KeptWorkPage, eligibility: "", short: undefined, address: "", balanceRead: null });
+  const shown = async (id: string, working: JobView[]) => {
+    await act(async () => root.render(createElement(MarketWorkerJobs, { key: id, supported: true, agents: [agent(id)], working, refresh() {} })));
+    return document.querySelectorAll("article").map((job) => job.querySelector("strong")!.textContent);
+  };
+  try {
+    expect(await shown("writer", [])).toEqual(["Job single", "Job contest", "Job other"]);
+    // Every state in which the claim is this agent's, from the take to the payment.
+    for (const status of ["starting", "working", "delivered", "changes_requested", "in_review", "paid", "problem"]) {
+      expect(await shown("writer", [taken("single", status), taken("contest", status)]), status).toEqual(["Job other"]);
+    }
+    // Given back, or never taken: it can be open again, and the list as it was read decides.
+    for (const status of ["refunded", "failed", "declined"])
+      expect(await shown("writer", [taken("single", status)]), status).toEqual(["Job single", "Job contest", "Job other"]);
+    // A job for one worker is gone for the person's other agents too. A contest goes on for them.
+    expect(await shown("editor", [taken("single", "working"), taken("contest", "working")])).toEqual(["Job contest", "Job other"]);
+    // With nothing left the list says so instead of showing an empty space.
+    expect(await shown("writer", ["single", "contest", "other"].map((task) => taken(task, "paid")))).toEqual([]);
+    expect(document.querySelectorAll("button").map((button) => button.textContent)).not.toContain("Review claim");
+    expect(document.body.textContent).toContain(emptyOpenJobsLine("", agent("writer")));
+  } finally {
+    await act(async () => root.unmount());
+    resetOpenJobsMemoryForTest();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("labels both sets of transfers on the release card and in chat", () => {
   const end = 1800000000;
   const notice = `If the release lands at or before ${new Date(end * 1000).toISOString()}, the worker (worker-address) gets the deposit. If it lands later, the buyer (buyer-address) gets it.`;
@@ -119,9 +240,14 @@ it("labels both sets of transfers on the release card and in chat", () => {
   // Market says the window in local words and the parties as who they are (real test 3); the chat keeps the wallet's exact notice.
   expect(card).not.toContain("at or before");
   expect(card).not.toContain(new Date(end * 1000).toISOString());
-  for (const words of ["If you give it back by ", "pays the deposit to the buyer", "Buyer: buyer-address", "If the release lands within the return window", "If the release lands after the return window",
+  for (const words of ["Give it back by ", "After that the buyer gets it, as if nothing had been delivered.", "Buyer: buyer-address", "<h4>If it is given back in time</h4>", "<h4>If it is given back too late</h4>",
     "claim-address to buyer-address", "claim-address to worker-address", "Job account to Buyer", "Job account to Your agent",
     'data-lamports="2298760"', 'data-lamports="7298760"']) expect(card).toContain(words);
+  // The addresses and exact sums stand once, at the end, for both ways it can go.
+  expect(card.match(/<summary>Addresses and exact sums<\/summary>/g)).toHaveLength(1);
+  const end_ = card.slice(card.indexOf("<summary>Addresses and exact sums</summary>"));
+  for (const words of ["If it is given back in time:", "Deposit, 0.005 SOL: claim-address to worker-address", "If it is given back too late:",
+    "Deposit, 0.005 SOL: claim-address to buyer-address", "Buyer: buyer-address"]) expect(end_).toContain(words);
   const chat = workQuoteForChat(release);
   expect(chat.job).not.toHaveProperty("release_deposit_goes_to");
   expect(chat).toMatchObject({ job: { release_terms: `If the release lands at or before ${new Date(end * 1000).toISOString()}, the worker gets the deposit. If it lands later, the buyer gets it.` },
@@ -131,18 +257,24 @@ it("labels both sets of transfers on the release card and in chat", () => {
   expect(JSON.stringify(chat)).not.toMatch(/-address/);
 });
 
-it("names the expired claim, deposit recipient and rent recipient in Market and chat", () => {
+it("names the overdue job, who gets its deposit and what comes back in Market and chat", () => {
   const cleanup: WorkerQuote = { ...quote, action: "release", job: { ...quote.job,
     cleanup: true, cleanupRecipient: quote.job.treasury, canRelease: true } };
   const card = renderToStaticMarkup(createElement(WorkApproval, { quote: cleanup, name: "Worker", refresh() {}, onNotice() {} }));
-  for (const words of ["Close expired claim", "Treasury<details><summary>Details</summary>treasury-address</details>", "returns the claim rent to the worker"]) expect(card).toContain(words);
+  for (const words of ["Close overdue job", "Treasury<details><summary>Details</summary>treasury-address</details>",
+    "This job is over for your agent. Its deposit goes to the treasury. Closing it brings back the rest."]) expect(card).toContain(words);
   expect(workForChat(cleanup.job)).toMatchObject({ claim_expired: true, cleanup_action: "release",
     cleanup_rent_goes_to: "your agent", cleanup_deposit_goes_to: "the marketplace treasury" });
 });
 
-it("names the network fee and the claim rent once on the Market work card (rt14-a, rt14-c bug 3)", () => {
+it("names the network fee and what is held once on the Market work card (rt14-a, rt14-c bug 3)", () => {
   const claim: WorkerQuote = { ...quote, flows: [...quote.flows, { label: "Claim rent", from: "worker-address", to: "claim-address", amount: small }] };
   const card = renderToStaticMarkup(createElement(WorkApproval, { quote: claim, name: "Agent", refresh() {}, onNotice() {} }));
-  expect(card.match(/network fee(?!s)/gi)).toHaveLength(1);
-  expect(card.match(/Claim rent/g)).toHaveLength(1);
+  // Once in the open, and once more beside its addresses at the end.
+  const open = card.replace(/<details>.*?<\/details>/gs, "");
+  expect(open.match(/network fee(?!s)/gi)).toHaveLength(1);
+  expect(open.match(/Held until the job is over/g)).toHaveLength(1);
+  expect(card.match(/network fee(?!s)/gi)).toHaveLength(2);
+  expect(card.match(/Held until the job is over/g)).toHaveLength(2);
+  expect(card).not.toContain("Claim rent");
 });

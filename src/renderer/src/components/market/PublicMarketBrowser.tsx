@@ -6,7 +6,7 @@ import { formatMoney } from "../../../../vendor/agenc-wallet/format.js";
 import type { ServiceView } from "../../../../vendor/agenc-wallet/types.js";
 import { useServices } from "./useServices.js";
 import { ServiceFilters } from "./ServiceFilters.js";
-import { ServiceDetails } from "./ServiceDetails.js";
+import { ServiceDetails, hireable } from "./ServiceDetails.js";
 
 interface PublicTask {
   pda: string; title: string; reward_usd: string | null; reward_sol: string | null; reward_usdc?: string;
@@ -56,11 +56,12 @@ export function PublicMarketBrowser({ readServices, readTasks, readInquiries, on
       <ul>{search.services?.map(row => <li key={row.listing}>
         <button type="button" onClick={() => select(row.listing)}>{row.name}</button> {formatMoney(row.price)}
         {selected === row.listing && (detailError ? <p role="alert">{detailError}</p> : detail?.listing === selected ? <>
-          <ServiceDetails service={detail} showAvailability={!publicClient || !detail.availability} />
-          {publicClient && detail.availability && <ListingInquiry identity={detail.availability.identity} client={publicClient} />}
+          <ServiceDetails service={detail} inquiries={publicClient && detail.availability &&
+            <ListingInquiry identity={detail.availability.identity} client={publicClient} snapshot={detail.availability.heartbeat}
+              hireable={hireable(detail)} />} />
           {detail.availability?.heartbeat?.inquiries && onAskProvider &&
             <button onClick={() => onAskProvider(detail)}>Connect to ask the provider</button>}
-          {detail.deliverySecs !== null && (!detail.state || detail.state === "active") &&
+          {hireable(detail) &&
             <button onClick={() => onSelectService(detail)}>Review hire</button>}
         </> : <p>Reading details…</p>)}
       </li>)}</ul>

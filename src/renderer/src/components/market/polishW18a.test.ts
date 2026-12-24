@@ -76,10 +76,11 @@ describe("rt17-a 5: Market's Take card lists the worker record once", () => {
       flows: [{ label: "Worker record rent", from: "W", to: "Job", amount: money("1733000", 17) }],
     } as unknown as WorkerQuote;
     const html = text(renderToStaticMarkup(createElement(WorkApproval, { quote, name: "My assistant", refresh: () => {}, onNotice: () => {} })));
-    expect(html).toContain("Worker record rent");
-    expect(html).not.toContain("First worker record cost");
+    const open = (card: string) => card.split("Addresses and exact sums")[0]!;
+    expect(open(html).match(/Your agent's marketplace record, once/gu)?.length).toBe(1);
     const without = text(renderToStaticMarkup(createElement(WorkApproval, { quote: { ...quote, flows: [] }, name: "My assistant", refresh: () => {}, onNotice: () => {} })));
-    expect(without.match(/First worker record cost/gu)?.length).toBe(1);
+    expect(without.match(/Your agent's marketplace record, once/gu)?.length).toBe(1);
+    for (const card of [html, without]) expect(card).not.toMatch(/record rent|record cost/iu);
   });
 });
 
@@ -99,7 +100,7 @@ describe("rt17-a 5 and rt17-b 1: the post button names what leaves in all", () =
   });
   it("is the Post form's button", () => {
     const source = readFileSync(new URL("./MarketHire.tsx", import.meta.url), "utf8");
-    expect(source).toContain("{postButtonLabel(quote, action.busy)}");
+    expect(source).toContain("approvalButton(quote, { form: postButtonLabel(quote, action.busy) })");
     expect(source).not.toMatch(/`Post for \$\{formatUsd\(quote\.price/u);
   });
 });
@@ -125,8 +126,8 @@ describe("rt17-b 4: small words", () => {
     expect(turnDownLaterWords({ ...turned, kind: "hire" } as never)).toContain("the price of $0.14 goes back to the buyer");
     expect(disputeNeed({ ...turned, kind: "request" } as unknown as JobView, Date.now())).toContain("the reward goes back to the buyer");
   });
-  it("drops the room path from the buyer's delivery text", () => {
-    expect(deliveryPreview("Saved the haiku in haiku.txt (plain text, in /work/outbox).").text).toBe("Saved the haiku in haiku.txt (plain text).");
+  it("keeps the room path from the buyer's delivery text", () => {
+    expect(deliveryPreview("Saved the haiku in haiku.txt (plain text, in /work/outbox).").text).toBe("Saved the haiku in haiku.txt (plain text, in /work/outbox).");
   });
 });
 

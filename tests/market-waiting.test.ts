@@ -14,6 +14,7 @@ import type { AgentView, JobView, Money, WalletOverview, WorkerQuote } from "../
 import { readEarnsNotBack, type MarketData } from "../src/renderer/src/market.js";
 import { NeedsYou } from "../src/renderer/src/components/market/MarketPane.js";
 import { WAITING_SHOWN, WaitingList, waitingCount, waitingRows } from "../src/renderer/src/components/market/WaitingForYou.js";
+import { workingJobText } from "../src/renderer/src/components/market/roomResultWords.js";
 
 const usd = (cents: number): Money => ({ lamports: String(cents * 100_000), usdCents: cents });
 const FORBIDDEN = /\b(escrow|lamports?|blockchain|on-chain|signature|transaction|rpc|pda|mainnet|devnet|keypair|private key|smart contract|token account)\b/i;
@@ -69,13 +70,15 @@ describe("what waits for the person in Market", () => {
     expect(html).not.toContain("Show all");
   });
 
-  it("shows a few rows of eight and keeps the rest behind Show all", () => {
-    const eight = rows(data({ offerAsks: Array.from({ length: 8 }, (_, index) => ask(index)) }));
-    expect(eight).toHaveLength(8);
-    const html = renderToStaticMarkup(createElement(WaitingList, { rows: eight }));
+  it("shows a dozen notifications immediately and offers the rest in longer lists", () => {
+    const list = rows(data({ offerAsks: Array.from({ length: 15 }, (_, index) => ask(index)) }));
+    const first = renderToStaticMarkup(createElement(WaitingList, { rows: list.slice(0, 12) }));
+    expect(first.match(/<li /g)).toHaveLength(12);
+    expect(visible(first)).not.toContain("Show all");
+    const html = renderToStaticMarkup(createElement(WaitingList, { rows: list }));
     expect(html.match(/<li /g)).toHaveLength(WAITING_SHOWN);
-    expect(visible(html)).toContain("Waiting for you 8");
-    expect(visible(html)).toContain("Show all 8");
+    expect(visible(html)).toContain("Waiting for you 15");
+    expect(visible(html)).toContain("Show all 15");
   });
 
   it("opens a delivery's job and keeps a reminder's dismiss behind Details", () => {
@@ -87,11 +90,38 @@ describe("what waits for the person in Market", () => {
     expect(shown).not.toContain("Dismiss reminder");
   });
 
-  it("names the main balance for a post paid from it, never your agent (rt14-c minor)", () => {
+  it("says of a post the person made that it is for them, never for your agent (rt14-c minor)", () => {
     const fromMain = { ...delivered, id: "job_main", agentId: "", kind: "request" } as unknown as JobView;
     const shown = visible(renderToStaticMarkup(createElement(WaitingList, { rows: rows(data({ buying: [fromMain] })) })));
-    expect(shown).toContain("From your main balance");
+    expect(shown).toContain("Delivered: A haiku about a garden For you · $0.20 to pay");
     expect(shown).not.toContain("your agent");
+    // One that cannot be paid yet names no price.
+    const unread = { ...fromMain, canApprove: false } as unknown as JobView;
+    expect(visible(renderToStaticMarkup(createElement(WaitingList, { rows: rows(data({ buying: [unread] })) })))).toContain("Delivered: A haiku about a garden For you ");
+  });
+
+  it("tells a delivery that came back after changes from the first one", () => {
+    const line = (more: Partial<JobView>) => visible(renderToStaticMarkup(createElement(WaitingList, { rows: rows(data({ buying: [{ ...delivered, ...more } as unknown as JobView] })) })));
+    expect(line({})).not.toMatch(/version/i);
+    expect(line({ round: 1 })).toContain("A haiku about a garden is ready Second version · For My assistant · $0.20 to pay");
+    expect(line({ round: 2 })).toContain("Third version · For My assistant");
+    expect(line({ round: 1, kind: "request", agentId: "" })).toContain("Delivered: A haiku about a garden Second version · For you · $0.20 to pay");
+  });
+
+  it("counts renewable lapses but excludes dismiss-only cards from both badges", () => {
+    const take = { id: "work_take", agentId: "agent_1", action: "claim", expiresAt: 1,
+      job: { title: "Sea", reward: usd(10) } } as unknown as WorkerQuote;
+    const value = data({ workAsks: [take,
+      { ...take, id: "work_closed", price: "ended", reason: "Someone else took this job." },
+      { ...take, id: "work_missing", action: "submit", job: { ...take.job, proposal: true } }] });
+    const list = rows(value);
+    expect(list).toHaveLength(3);
+    expect(waitingCount(value, Date.now())).toBe(1);
+    const shown = visible(renderToStaticMarkup(createElement(WaitingList, { rows: list })));
+    expect(shown).toContain("Waiting for you 1");
+    expect(shown.match(/Get a new price/g)).toHaveLength(1);
+    expect(shown.match(/Dismiss/g)).toHaveLength(3);
+    expect(shown).toContain("Someone else took this job.");
   });
 
   it("says the room's result is ready on a Submit row (rt14-a 1)", () => {
@@ -99,9 +129,20 @@ describe("what waits for the person in Market", () => {
       id: `work_${action}`, agentId: "agent_1", action, expiresAt: 60_000, flows: [], balances: [],
       charge: usd(0), dailyRemaining: usd(0), job: { title: "A sea sentence", cleanup: false, reward: usd(10) },
     }) as unknown as WorkerQuote;
-    const list = rows(data({ workAsks: [work("submit"), work("claim")] }));
+    const draft = work("submit");
+    const proposal = { ...draft, id: "proposal", job: { ...draft.job, proposal: true, ownDeliveryText: "Alternative" } };
+    const list = rows(data({ workAsks: [draft, work("claim"), proposal] }));
+    expect(list.find(row => row.key === "work:proposal")?.note).toMatch(/agent proposal/i);
     expect(list.find((row) => row.key === "work:work_submit")?.note).toBe("The room's result is ready.");
     expect(list.find((row) => row.key === "work:work_claim")?.note).toBeNull();
+  });
+
+  it("names the tab on a job's line, since the list's own heading is only on that tab", () => {
+    const held = { role: "working", status: "working", agentId: "agent_1", task: "task_1" } as unknown as JobView;
+    const submit = (job: object) => [{ id: "work", agentId: "agent_1", action: "submit", expiresAt: 60_000,
+      job: { task: "task_1", ...job } } as unknown as WorkerQuote];
+    expect(workingJobText(held, submit({ proposal: true }), "", 0)).toBe("Agent proposal in Notifications. For your saved delivery, choose Review submission in Jobs.");
+    expect(workingJobText(held, submit({ ownDeliveryText: "Mine" }), "", 0)).toBe("Your delivery is ready. Review it in Notifications.");
   });
 
   it("never puts an address or the machinery's words in a row", () => {
@@ -227,4 +268,20 @@ describe("a change Market asked for by itself", () => {
     expect(rows(data({ buying: [own] }))).toHaveLength(0);
     expect(rows(data({ working: [{ ...asked, id: "job_sold", role: "working" } as JobView] }))).toHaveLength(0);
   });
+});
+
+it("shows which previous wallet action is waiting, since when, and safe next steps without controls", async () => {
+  const { DecisionWaits } = await import("../src/renderer/src/components/market/MarketPane.js");
+  const since = new Date(2026, 11, 18, 12, 34).getTime();
+  const html = renderToStaticMarkup(createElement(DecisionWaits, {
+    waits: [{ action: "Payment", jobId: delivered.id, since }, { action: "USDC credit", since: null }],
+    data: data({ buying: [delivered] }),
+  }));
+  const shown = text(html);
+  expect(shown).toContain(delivered.title);
+  expect(shown).toMatch(/Payment.*since Dec 18.*12:34/);
+  expect(shown).toMatch(/USDC credit.*time.*unknown/i);
+  expect(shown).toMatch(/Jobs.*Home.*paid work.*restart your computer/i);
+  expect(html).not.toContain("<button");
+  expect(shown).not.toMatch(FORBIDDEN);
 });

@@ -27,6 +27,7 @@ import {
   readyRoomHost,
   roomArch,
   ROOM_LIMITS,
+  type RoomNode,
 } from "./jobRoom/room.js";
 import {
   loadServiceBundle,
@@ -133,12 +134,14 @@ export async function pinnedRoom(options: {
   assets: string;
   rooms: string;
   vfkit?: string;
+  node?: RoomNode;
 }): Promise<PeerService> {
   if (!validServicePin(options.pin))
     throw new Error("Choose a rehearsed service.");
-  const host = await readyRoomHost(
-    options.vfkit ? { vfkit: options.vfkit } : {},
-  );
+  const host = await readyRoomHost({
+    ...(options.vfkit && { vfkit: options.vfkit }),
+    ...(options.node && { node: options.node }),
+  });
   const arch = roomArch(host);
   const assets = await loadRoomAssets(options.assets, arch, builtPins()[arch]);
   await mkdir(options.rooms, { recursive: true, mode: 0o700 });
@@ -180,7 +183,7 @@ export async function pinnedRoom(options: {
       );
       const dir = await mkdtemp(join(options.rooms, "paired-"));
       try {
-        const room = await openRoom(host, assets, join(dir, "room"));
+        const room = await openRoom(host, assets, join(dir, "room"), ROOM_LIMITS, options.rooms);
         try {
           const answer = await runServiceBundle(
             room,
@@ -378,7 +381,7 @@ export async function peerCommand(
     : [];
   if (listed.length !== files.length) throw new Error("Invalid delivery type.");
   await new Promise<void>((resolve, reject) =>
-    process.stdout.write(withFiles(answer, listed, prefix ?? "") + "\n", (e) =>
+    process.stdout.write(listed.length ? withFiles(answer, listed, prefix!) : answer + "\n", (e) =>
       e ? reject(e) : resolve(),
     ),
   );

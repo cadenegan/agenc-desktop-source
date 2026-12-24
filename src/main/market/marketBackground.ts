@@ -15,7 +15,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { MarketNetwork } from "../../shared/market.js";
 
@@ -60,6 +60,34 @@ export async function backgroundUnitState(manager: BackgroundServiceManager, spe
 export function backgroundName(userDataPath: string, network: MarketNetwork): string {
   const profile = createHash("sha256").update(`${userDataPath}\0${network}`).digest("hex").slice(0, 16);
   return `ai.tetsuo.agenc-market.${profile}`;
+}
+
+/** How long the files of an earlier background wallet stay, for looking into a fault. */
+const EARLIER_FILES_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * A wallet that takes over from another has a name of its own, so the earlier
+ * one leaves its log, its property list and its connection mark behind, and
+ * nothing reads them again. Removes those untouched for two weeks. Only files
+ * of this profile and network go, never one of the wallet that runs now.
+ */
+export function forgetEarlierFiles(spec: Pick<BackgroundSpec, "name" | "folder">, now = Date.now()): string[] {
+  const ours = /^ai\.tetsuo\.agenc-market\.[0-9a-f]{16}/.exec(spec.name)?.[0];
+  if (!ours) return [];
+  const gone: string[] = [];
+  let files: string[];
+  try { files = readdirSync(spec.folder); } catch { return gone; }
+  for (const file of files) {
+    const name = /^(ai\.tetsuo\.agenc-market\.[0-9a-f]{16}(?:-[0-9a-f-]{36})?)\.(?:log|plist|connection)$/.exec(file)?.[1];
+    if (!name?.startsWith(ours) || name === spec.name) continue;
+    try {
+      const stat = lstatSync(join(spec.folder, file));
+      if (!stat.isFile() || now - stat.mtimeMs < EARLIER_FILES_MS) continue;
+      rmSync(join(spec.folder, file));
+      gone.push(file);
+    } catch { /* It can go next time. */ }
+  }
+  return gone;
 }
 
 /**
@@ -135,6 +163,12 @@ export function plainSettings(env: NodeJS.ProcessEnv): Record<string, string> {
   return kept;
 }
 
+/**
+ * A service manager adds the session's own variables to those a unit names. These would change what Node does before
+ * the service's program runs, so every unit names them empty.
+ */
+const NO_NODE_SETTINGS: Readonly<Record<string, string>> = { NODE_OPTIONS: "", NODE_COMPILE_CACHE: "", OPENSSL_CONF: "" };
+
 /** The `systemd-run` arguments for a spec: a transient user service. */
 export function systemdRunArgs(spec: BackgroundSpec): string[] {
   return [
@@ -148,7 +182,7 @@ export function systemdRunArgs(spec: BackgroundSpec): string[] {
     "--property=KillSignal=SIGTERM",
     "--property=TimeoutStopSec=20",
     "--property=UMask=0077",
-    ...Object.entries(spec.env).map(([name, value]) => `--setenv=${name}=${value}`),
+    ...Object.entries({ ...spec.env, ...NO_NODE_SETTINGS }).map(([name, value]) => `--setenv=${name}=${value}`),
     "--",
     ...spec.command,
   ];
@@ -156,7 +190,7 @@ export function systemdRunArgs(spec: BackgroundSpec): string[] {
 
 /** The manager could not say whether a service runs: it may, so nothing may take it as stopped. */
 export class ServiceStatusUnknown extends Error {
-  constructor(manager: string, status: number | null) {
+  constructor(manager: string, status: number | null, readonly unitReported = false) {
     super(`${manager} could not say whether the service runs (${status === null ? "no answer" : `status ${status}`})`);
     this.name = "ServiceStatusUnknown";
   }
@@ -196,7 +230,7 @@ export function systemdUserManager(
         if (/^[1-9]\d*$/.test(fields.MainPID ?? "")) return "running";
       }
       // A pending restart can have no PID yet. Leave its registration alone.
-      throw new ServiceStatusUnknown("systemd", status);
+      throw new ServiceStatusUnknown("systemd", status, true);
     }
     // A session bus can run without systemd. It can also be private to this
     // session while the user manager listens on its own socket.
@@ -244,7 +278,7 @@ function xml(text: string): string {
 /** The launchd property list for a spec. */
 export function launchdPlist(spec: BackgroundSpec): string {
   const strings = (values: readonly string[]): string => values.map((value) => `    <string>${xml(value)}</string>`).join("\n");
-  const env = Object.entries(spec.env)
+  const env = Object.entries({ ...spec.env, ...NO_NODE_SETTINGS })
     .map(([name, value]) => `    <key>${xml(name)}</key>\n    <string>${xml(value)}</string>`)
     .join("\n");
   const log = join(spec.folder, `${spec.name}.log`);

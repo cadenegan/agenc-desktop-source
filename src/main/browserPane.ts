@@ -1,4 +1,5 @@
 import { ownValue } from "../shared/ownValue.js";
+import { BrowserDownloads } from "./browserDownloads.js";
 import { plainUserAgent } from "./plainUserAgent.js";
 import { evaluateBrowserExpression } from "./browserEvaluation.js";
 /**
@@ -497,6 +498,8 @@ interface BrowserTab {
   readonly downloads: string[];
   agentActions: number;
   pendingNavigations: number;
+  /** The empty page of a new tab, while it loads. */
+  home?: Promise<void>;
   agentGrace?: ReturnType<typeof setTimeout>;
   loadPaint?: ReturnType<typeof setTimeout>;
   stopHiddenPaint?: () => void;
@@ -758,8 +761,8 @@ export class BrowserPane {
   readonly #debuggerUsers = new WeakMap<WebContents, { count: number; attachedHere: boolean }>();
   readonly #partitionNames = new Set<string>();
   #onState: (state: BrowserState) => void = () => {};
-  /** Where page downloads are saved; set to the active session's cwd. */
-  #downloadDir = "/tmp/agenc-browser-downloads";
+  /** Where page downloads are saved; follows the active session's cwd. */
+  readonly #saves = new BrowserDownloads();
   readonly #console: string[] = [];
   /** Origins seen in this pane, and whether the user has blocked them. */
   #sites = new Map<string, boolean>();
@@ -872,7 +875,7 @@ export class BrowserPane {
 
   /** Keep downloads next to the work: <session cwd>/.agenc/downloads. */
   setDownloadDir(cwd: string): void {
-    if (cwd.startsWith("/")) this.#downloadDir = join(cwd, ".agenc", "downloads");
+    this.#saves.use(cwd);
   }
 
   get state(): BrowserState {
@@ -1178,11 +1181,9 @@ export class BrowserPane {
       // A local file is already on this machine: downloading one only copies it, possibly next to a
       // page that can load it. The user opens local files; pages never fetch them as downloads.
       if (item.getURLChain().some(url => pageTarget(url) === "file")) { item.cancel(); return; }
-      const directory = this.#downloadDir;
-      const target = join(directory, item.getFilename());
-      void mkdir(directory, { recursive: true }).then(() => {
-        item.setSavePath(target);
-      });
+      const target = this.#saves.pathFor(item.getFilename());
+      if (target === null) { item.cancel(); return; }
+      item.setSavePath(target);
       item.once("done", (_doneEvent, state) => {
         if (state === "completed") { this.#downloads.push(target); downloads.push(target); }
       });
@@ -1221,7 +1222,10 @@ export class BrowserPane {
       };
     }
     this.#layoutTabs(view);
-    if (loadHome) void contents.loadURL(HOME_URL).catch(() => {});
+    if (loadHome) {
+      tab.home = contents.loadURL(HOME_URL).catch(() => {});
+      void tab.home.then(() => { tab.home = undefined; });
+    }
     return view;
   }
 
@@ -1497,6 +1501,9 @@ export class BrowserPane {
     }
     const load = async (): Promise<PageSnapshot> => {
       const user = tab.owner === null && !byAgent;
+      // An address that arrives while a new tab still loads its empty page can get lost: the tab stays empty, and Electron
+      // keeps a frame that is gone. So the empty page comes first. It takes a few hundredths of a second.
+      if (tab.home !== undefined) await Promise.race([tab.home, delay(2_000)]);
       // Only a path the person typed or picked can use the text view in this tab.
       const shown = user && localFiles === "any" && textView ? await textToShowAt(address) : null;
       if (shown !== null) {
@@ -1641,18 +1648,30 @@ export class BrowserPane {
   }
 
   async #snapshotOf(contents: WebContents): Promise<PageSnapshot> {
-    return (await contents.executeJavaScript(SNAPSHOT_SCRIPT, true)) as PageSnapshot;
+    return this.#inPage<PageSnapshot>(contents, SNAPSHOT_SCRIPT);
+  }
+
+  /**
+   * Run a script of this pane in the page. For a moment after a load Electron can still hold the frame the page has just
+   * left, and refuses before anything runs (0.1.39 on a slow computer). The frame in its place answers a moment later.
+   */
+  async #inPage<T>(contents: WebContents, script: string): Promise<T> {
+    for (let left = 20; ; left -= 1) {
+      try { return (await contents.executeJavaScript(script, true)) as T; }
+      catch (error) {
+        if (left === 0 || contents.isDestroyed() || !(error instanceof Error && error.message.includes(FRAME_LEFT))) throw error;
+        await delay(50);
+      }
+    }
   }
 
   async readText(maxChars = 8000, target?: BrowserTarget): Promise<string> {
     const view = this.#entryView(target);
-    const text = await this.#withAgentActivity(view, async () => (await view.webContents.executeJavaScript(
+    const text = await this.#withAgentActivity(view, () => this.#inPage<string>(view.webContents,
       `(() => {
         const main = document.querySelector('main,article') || document.body;
         return (main.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim();
-      })()`,
-      true,
-    )) as string);
+      })()`));
     return text.slice(0, maxChars);
   }
 
@@ -1715,8 +1734,8 @@ export class BrowserPane {
     if (view === undefined) throw new Error("Browser tab is no longer available.");
     for (let attempt = 0; attempt < 40; attempt += 1) {
       checkBrowserCancellation(signal);
-      const point = await withTimeout(contents.executeJavaScript(`(${RESOLVE_FN})(${JSON.stringify(ref)})`, true), Math.max(1, deadline - Date.now())) as
-        { x: number; y: number; viewportWidth: number; viewportHeight: number } | null;
+      const point = await withTimeout(this.#inPage<{ x: number; y: number; viewportWidth: number; viewportHeight: number } | null>(
+        contents, `(${RESOLVE_FN})(${JSON.stringify(ref)})`), Math.max(1, deadline - Date.now()));
       checkBrowserCancellation(signal);
       if (point === null) return null;
       const bounds = view.getBounds();
@@ -1822,14 +1841,12 @@ export class BrowserPane {
       if (options.text === undefined && options.selector === undefined) {
         if (!contents.isLoading()) return "page settled";
       } else {
-        const hit = (await contents.executeJavaScript(
+        const hit = await this.#inPage<boolean>(contents,
           `(() => {
             ${options.selector !== undefined ? `if (document.querySelector(${JSON.stringify(options.selector)})) return true;` : ""}
             ${options.text !== undefined ? `if ((document.body.innerText || "").includes(${JSON.stringify(options.text)})) return true;` : ""}
             return false;
-          })()`,
-          true,
-        )) as boolean;
+          })()`);
         if (hit) return "condition met";
       }
       await delay(400);
@@ -2133,12 +2150,12 @@ export class BrowserPane {
    */
   async #captureAnnotation(overlay: BrowserOverlay, region: AnnotationRegion | null): Promise<void> {
     const contents = overlay.contents;
-    const directory = this.#downloadDir;
-    const stillCurrent = () => this.#activeOverlay(overlay) && directory === this.#downloadDir;
+    const project = this.#saves.project;
+    const stillCurrent = () => this.#activeOverlay(overlay) && project === this.#saves.project;
     try {
       await this.#overlayCommand(contents, "window.__agencDraw?.hideBar()");
       if (!stillCurrent()) return;
-      const target = await this.#saveScreenshot(contents, directory, region === null ? undefined : padRegion(region), stillCurrent);
+      const target = await this.#saveScreenshot(contents, this.#saves.folder(), region === null ? undefined : padRegion(region), stillCurrent);
       if (target !== null && stillCurrent()) this.#onImage(target);
     } catch { /* A failed or stale capture must not inject anything into the composer. */ }
     finally {
@@ -2155,7 +2172,7 @@ export class BrowserPane {
    * writes, and hand the path back so the UI can reveal it.
    */
   async saveScreenshot(region?: AnnotationRegion): Promise<string> {
-    return (await this.#saveScreenshot(this.#ensureView().webContents, this.#downloadDir, region))!;
+    return (await this.#saveScreenshot(this.#ensureView().webContents, this.#saves.folder(), region))!;
   }
 
   async #saveScreenshot(contents: WebContents, directory: string, region?: AnnotationRegion, stillCurrent: () => boolean = () => true): Promise<string | null> {
@@ -2221,6 +2238,9 @@ export class BrowserPane {
     }
   }
 }
+
+/** What Electron says when a script was meant for a frame that is no longer there. Nothing has run then. */
+const FRAME_LEFT = "Render frame was disposed before WebFrameMain could be accessed";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

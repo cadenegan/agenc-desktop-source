@@ -64,6 +64,7 @@ const APPROVAL = {
 function harness(options: { focused?: boolean; historyFile?: string; jobs?: JobView[]; offerAsks?: MarketOfferAsk[] } = {}) {
   const shown: Array<{ title: string; body: string }> = [];
   let opened = 0;
+  let openedAt: unknown;
   let lastClick: (() => void) | null = null;
   const jobs = options.jobs ?? [job({})];
   const notify = createMarketNotifier({
@@ -84,8 +85,9 @@ function harness(options: { focused?: boolean; historyFile?: string; jobs?: JobV
       if (method === "work.pending") return { ok: true, result: [{ id: "work_request", action: "release", job: {} }] };
       return { ok: false, error: { code: "BAD_REQUEST", message: "no" } };
     },
-    openMarket: () => {
+    openMarket: (link) => {
       opened += 1;
+      openedAt = link;
     },
     appFocused: () => options.focused ?? false,
     offerAsks: () => options.offerAsks ?? [],
@@ -93,10 +95,37 @@ function harness(options: { focused?: boolean; historyFile?: string; jobs?: JobV
     now: () => NOW,
   });
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
-  return { notify, shown, settle, click: () => lastClick?.(), opened: () => opened };
+  return { notify, shown, settle, click: () => lastClick?.(), opened: () => opened, openedAt: () => openedAt };
 }
 
 describe("market notices", () => {
+  it.each([false, true])("sends one missing file warning across restart, prior reminder %s", async early => {
+    const historyFile = join(mkdtempSync(join(tmpdir(), "last-file-")), "notices.json");
+    const shown: string[] = [];
+    let now = NOW, missing = !early;
+    const start = () => createMarketNotifier({ historyFile, now: () => now, appFocused: () => false,
+      port: { show: (title, body) => shown.push(title + " " + body) }, openMarket() {}, call: async () => ({ ok: true, result: {} }),
+      readInbox: async () => [{ id: "last", jobId: "job", agentId: "", role: "buying", event: "review", title: "job",
+        dueAt: NOW + 7200000, stage: "new", ...(missing && { finalMissingFile: true, missingFiles: ["Report.txt"] }) }] });
+    if (early) {
+      const notify = start();
+      await notify.catchUp();
+      notify.dispose();
+      expect(shown).toHaveLength(1);
+      shown.length = 0;
+      missing = true;
+    }
+    for (const elapsed of [0, 3600000]) {
+      now = NOW + elapsed;
+      const notify = start();
+      await notify.catchUp();
+      await notify.catchUp();
+      notify.dispose();
+    }
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatch(/file.*Report\.txt.*pay.*turn/i);
+  });
+
   it("announces each worker quote once and opens Market for the transfer terms", async () => {
     const h = harness();
     for (let i = 0; i < 2; i++) h.notify({ type: "approval", approvalId: "work_request" });
@@ -184,6 +213,9 @@ describe("market notices", () => {
     });
     // A delivered request is named by its first words.
     expect(jobNotice(job({ kind: "request", title: "A haiku about rain" }), NOW)?.title).toBe("Delivered: A haiku about rain");
+    // One that came back after changes says that it is not the first.
+    expect(jobNotice(job({}), NOW)?.body).toMatch(/^Look at it and approve it/);
+    expect(jobNotice(job({ round: 1 }), NOW)?.body).toMatch(/^Second version\. Look at it and approve it/);
   });
 
   it("tells a provider it may dispute a revision 9 turn-down, for how much and until when, and never that it is paid", () => {
@@ -312,6 +344,22 @@ describe("market notices", () => {
     away.notify({ type: "approval", approvalId: "offer_gone" });
     await away.settle();
     expect(away.shown.map((entry) => entry.title)).toEqual(["My assistant wants to offer Security Code Reporter"]);
+  });
+
+  it("opens Notifications for whatever waits for a yes, and the job itself for a job", async () => {
+    const h = harness({ offerAsks: [{ id: "offer_1", agentId: "agent_1", agentName: "My assistant", kind: "retire", name: "Security Code Reporter",
+      description: "", priceCents: 1_000, charged: false, cost: null, note: null, funding: null, network: "mainnet", createdAt: 0, expiresAt: 1 }] });
+    for (const approvalId of ["ap_1", "offer_1", "work_request"]) {
+      h.notify({ type: "approval", approvalId });
+      await h.settle();
+      h.click();
+      expect(h.openedAt(), approvalId).toBe("notifications");
+    }
+    h.notify({ type: "job", jobId: "job_1" });
+    await h.settle();
+    h.click();
+    expect(h.openedAt()).toEqual({ jobId: "job_1", role: "buying" });
+    expect(h.opened()).toBe(4);
   });
 });
 

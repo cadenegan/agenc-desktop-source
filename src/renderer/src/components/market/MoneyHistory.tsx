@@ -1,14 +1,15 @@
-import { useState } from "react";
-import { usdcUnits } from "../../../../shared/market.js";
+import { useState, type ReactNode } from "react";
+import { receiptAmount, usdcUnits } from "../../../../shared/market.js";
 import { exactAmount } from "../../../../vendor/agenc-wallet/format.js";
 import type { HistoryRow, MoneyMethods } from "../../../../vendor/agenc-wallet/money-operations.js";
-import type { Money } from "../../../../vendor/agenc-wallet/types.js";
+import type { JobView, Money } from "../../../../vendor/agenc-wallet/types.js";
 import { Dollars } from "./DollarsFirst.js";
 
 /** A history row's kind in plain words. */
-const KIND_WORDS: Record<HistoryRow["kind"], string> = {
+const KIND_WORDS: Record<HistoryRow["kind"] | "credit" | "collection", string> = {
+  credit: "USDC credit", collection: "USDC collection",
   deposit: "Deposit", fee: "Network fee", refund: "Refund", rent: "Deposits collected", transfer: "Transfer",
-  settlement: "Job paid", "job funding": "Job funded", "job check": "Job check", "job update": "Job update",
+  settlement: "Job paid", "job funding": "Job funded", "job check": "Safety check of a job", "job update": "Step of a job",
   rating: "Rating", "stake return": "Stake returned", "service setup": "Service setup", other: "Other change",
   registration: "Agent registration", "job claim": "Job claim", "job delivery": "Job delivery", "job release": "Job given back",
   dispute: "Dispute bond and deposit",
@@ -45,11 +46,120 @@ export function joinTransfers(rows: readonly HistoryRow[]): (HistoryRow | { pair
   return out;
 }
 
-/** A token receipt's SOL balance change already includes the network fee. */
+/** Optional on receipts from older wallet versions. */
+type Leg = { task: string; signature: string; kind: string; amount: Money; recipient: string; deferred: boolean };
+type ReceiptRow = HistoryRow & { usdcMovements?: Leg[]; usdcTransfer?: boolean };
+
+/** Credits and itemized legs describe the same event. Keep unmatched credit
+ * receipts, including a confirmed collection whose logs were unavailable. */
+function Movements({ legs = [], row }: { legs?: Leg[]; row?: ReceiptRow }) {
+  const account = row?.account;
+  const credits = [...(row?.usdcCredits ?? [])];
+  for (const leg of legs) {
+    if (leg.recipient !== account || leg.signature !== row?.signature || (!leg.deferred && leg.kind !== "credit collected")) continue;
+    const units = usdcUnits(leg.amount);
+    const match = credits.findIndex(c => c.task === leg.task && c.kind === (leg.deferred ? "credited" : "collected") &&
+      units !== null && usdcUnits(c.amount) === units);
+    if (match >= 0) credits.splice(match, 1);
+  }
+  return <>{legs.map((leg, index) => <div key={index}>
+    {leg.kind === "credit collected" ? "Collected " : leg.kind.charAt(0).toUpperCase() + leg.kind.slice(1) + " · "}{receiptAmount(leg.amount)}
+    {leg.recipient === account ? " to this account"
+      : leg.kind === "bond award" || leg.kind === "deposit award" ? " to the buyer"
+      : leg.kind === "bond return" || leg.kind === "deposit return" ? " to the worker" : ""}
+    {leg.deferred && " · Held as a credit"}
+    <details className="market-details"><summary>Recipient</summary>
+      <p>{leg.recipient}</p><p>Task {leg.task}</p>
+    </details>
+  </div>)}
+  {credits.map((event, index) => <div key={index}>
+    {event.kind === "credited" ? "Credited" : "Collected"} {receiptAmount(event.amount)}
+    <details className="market-details"><summary>Job</summary>{event.task}</details>
+  </div>)}</>;
+}
+
+/** Split out the exact fee once. Other changes can include several kinds of rent. */
+function solWords(row: HistoryRow): string[] {
+  const other = BigInt(row.delta) + BigInt(row.payerFee);
+  return [...(other === 0n ? [] : [`Deposits and other SOL ${exactAmount({ lamports: String(other), usdCents: null })}`]),
+    ...(row.payerFee === "0" ? [] : [`Fee ${exactAmount({ lamports: row.payerFee, usdCents: null })}`])];
+}
+
 function SolChange({ row }: { row: HistoryRow }) {
-  const fee = row.payerFee === "0" ? null : exactAmount({ lamports: row.payerFee, usdCents: null });
-  if (row.delta === "0" || row.delta === `-${row.payerFee}`) return fee && <> · Fee {fee}</>;
-  return <> · SOL change {exactAmount({ lamports: row.delta, usdCents: null })}{fee && ` (includes ${fee} fee)`}</>;
+  return <>{solWords(row).map(words => <span key={words} style={{ display: "block" }}> · {words}</span>)}</>;
+}
+
+/** What a movement of USDC was for whoever reads the job: `own` is the balance or the agent that these receipts are about. */
+function legWords(leg: Leg, job: Pick<JobView, "role" | "kind">, own: string): string {
+  const buying = job.role === "buying", other = buying ? (job.kind === "request" ? "the worker" : "the provider") : "the buyer";
+  const worker = buying ? `${other.charAt(0).toUpperCase()}${other.slice(1)}'s` : null;
+  switch (leg.kind) {
+    case "funding": return buying ? "Put aside for this job" : "Put aside by the buyer";
+    // One that waits as a credit has not arrived yet.
+    case "reward": return `${leg.deferred ? "For" : "Paid to"} ${buying ? other : own}`;
+    case "refund": return `${leg.deferred ? "Comes" : "Came"} back to ${buying ? own : other}`;
+    case "marketplace fee": return "To the marketplace";
+    case "operator fee": return "To the operator";
+    case "referrer fee": return "To whoever recommended the service";
+    case "deposit posted": return worker ? `${worker} deposit put down` : "Deposit put down";
+    case "deposit return": return worker ? `${worker} deposit, back to it` : `Deposit back to ${own}`;
+    case "deposit award": return worker ? `${worker} deposit, to ${own}` : "Deposit, to the buyer";
+    case "bond posted": return worker ? `${worker} bond put down` : "Bond put down";
+    case "bond return": return worker ? `${worker} bond, back to it` : `Bond back to ${own}`;
+    case "bond award": return worker ? `${worker} bond, to ${own}` : "Bond, to the buyer";
+    default: return `Collected for ${own}`;
+  }
+}
+
+/** Who got what, a line each, in the order it happened. A step that moved no USDC has none: it stands behind Details. */
+function paymentLines(rows: readonly ReceiptRow[], payout: readonly Leg[], job: JobView, own: string): { label: string; amount: Money }[] {
+  const said = (leg: Leg, account?: string) => ({ amount: leg.amount,
+    label: legWords(leg, job, own) + (!leg.deferred ? "" : leg.recipient === account ? ", waits for you on Home" : ", waits as a credit") });
+  return [...rows.filter(row => !row.failed).flatMap(row => {
+    const legs = row.usdcMovements ?? [];
+    if (legs.length) return legs.map(leg => said(leg, row.account));
+    if (row.usdcCredits?.length) return row.usdcCredits.map(event => ({ amount: event.amount, label: event.kind === "credited" ? "Waits for you on Home" : `Collected for ${own}` }));
+    const units = usdcUnits(row.tokenDelta);
+    if (units === null || units === 0n) return [];
+    // A receipt whose lines could not be read says only what the balance did.
+    const amount = { ...row.tokenDelta!, units: String(units < 0n ? -units : units), lamports: String(units < 0n ? -units : units) };
+    return [{ amount, label: units < 0n ? (row.kind === "job funding" ? "Put aside for this job" : `Went out of ${own}`) : `Came to ${own}` }];
+  }), ...payout.map(leg => said(leg))];
+}
+
+/** The payments of a USDC job: who got what in the open. Every step, account and exact sum stands behind one Details. */
+export function JobReceipt({ job, own, children }: {
+  job: JobView & { usdcReceipts?: ReceiptRow[]; usdcPayout?: Leg[] };
+  /** "your main balance", or whose own money: the balance these receipts are about. */
+  own: string;
+  children?: ReactNode;
+}) {
+  const rows: ReceiptRow[] = job.usdcReceipts ?? [];
+  const indexed = rows.some(row => row.usdcMovements?.some(leg => leg.kind === "reward"));
+  const payout = indexed ? [] : job.usdcPayout ?? [];
+  if (!rows.length && !payout.length) return <>{children}</>;
+  const lines = paymentLines(rows, payout, job, own);
+  return <section aria-label="Payments" style={{ overflowWrap: "anywhere" }}>
+    <h4>Payments</h4>
+    {lines.length > 0 && <dl className="market-costs">{lines.map(({ label, amount }, index) =>
+      <div key={index}><dt>{label}</dt><dd className="market-cost-amount">{receiptAmount(amount)}</dd></div>)}</dl>}
+    {!indexed && !payout.length && children}
+    <details className="market-details"><summary>Details</summary>
+      {rows.map(row => <div key={row.signature}>
+        <p>{row.failed ? "This step failed." : KIND_WORDS[row.kind] ?? "Other change"}{row.at !== null && <> · {new Date(row.at).toLocaleString()}</>}</p>
+        {row.tokenDelta && <p>Change {receiptAmount(row.tokenDelta)}</p>}
+        {solWords(row).map(words => <p key={words}>{words}</p>)}
+        {row.usdcMovements?.map((leg, index) => <LegDetails key={index} leg={leg} />)}
+        <p>Account {row.account}</p>
+        <p>Receipt {row.signature}</p>
+      </div>)}
+      {payout.length > 0 && <div>{payout.map((leg, index) => <LegDetails key={index} leg={leg} />)}<p>Receipt {payout[0]!.signature}</p></div>}
+    </details>
+  </section>;
+}
+
+function LegDetails({ leg }: { leg: Leg }) {
+  return <p>{leg.kind.charAt(0).toUpperCase() + leg.kind.slice(1)} {receiptAmount(leg.amount)}{leg.deferred && ", held as a credit"}, to {leg.recipient}</p>;
 }
 
 /** The two sides of a transfer between the person's own balances, as one row. */
@@ -57,40 +167,56 @@ function TransferEntry({ pair: [from, to], amount, onReceipt }: { pair: [History
   const moved = to.tokenDelta ?? amount(to.delta);
   const fee = !to.tokenDelta && from.payerFee !== "0" ? amount(from.payerFee) : null;
   return <li>
-    Transfer between your balances · Moved <Dollars amount={moved}/>
+    Transfer between your balances · Moved {to.tokenDelta ? receiptAmount(moved) : <Dollars amount={moved}/>}
     {to.tokenDelta && <><SolChange row={from}/><SolChange row={to}/></>}
     {fee && <> · Fee <Dollars amount={fee}/></>}
     {from.at !== null && <> · {new Date(from.at).toLocaleString()}</>}
     <details className="market-details"><summary>Details</summary>
-      <p>Moved {exactAmount(moved)}{fee && <>, fee {exactAmount(fee)}</>}</p>
-      <p>From account {from.account}{from.tokenDelta && <SolChange row={from}/>}</p>
-      <p>To account {to.account}{to.tokenDelta && <SolChange row={to}/>}</p>
+      <p>Moved {receiptAmount(moved)}{fee && <>, fee {exactAmount(fee)}</>}</p>
+      <p>From account {from.account}</p>
+      <p>To account {to.account}</p>
       {from.jobId && <p>Job {from.jobId}</p>}
       <button onClick={() => onReceipt(from.signature)}>Receipt {from.signature}</button>
     </details></li>;
 }
 
 /** Keep token amounts out of the SOL exchange-rate conversion. */
-function HistoryEntry({ row, amount, onReceipt }: { row: HistoryRow; amount: Props["amount"]; onReceipt: Props["onReceipt"] }) {
+function HistoryEntry({ row, amount, onReceipt }: { row: ReceiptRow; amount: Props["amount"]; onReceipt: Props["onReceipt"] }) {
+  const details = <>
+    <p>Account {row.account}</p>
+    {row.externalSender && <p>From {row.externalSender}</p>}
+    {row.jobId && <p>Job {row.jobId}</p>}
+    <button onClick={() => onReceipt(row.signature)}>Receipt {row.signature}</button>
+  </>;
+  const collection = (row.kind as keyof typeof KIND_WORDS) === "collection";
+  if (row.failed || collection || row.usdcCredits?.length || row.usdcMovements?.length) return <li>
+    {row.failed ? (row.usdcTransfer || row.tokenDelta ? "Failed. No USDC moved." : "This step failed.")
+      : collection && !row.usdcCredits?.length && !row.usdcMovements?.length ? "USDC collection"
+      : <Movements legs={row.usdcMovements} row={row}/>}
+    <SolChange row={row}/>
+    {row.at !== null && <> · {new Date(row.at).toLocaleString()}</>}
+    <details className="market-details"><summary>Details</summary>
+      {!row.failed && row.tokenDelta && !row.usdcCredits?.some(event =>
+        event.kind === "collected" && usdcUnits(event.amount) === usdcUnits(row.tokenDelta)) &&
+        <p>Token balance change {receiptAmount(row.tokenDelta)}</p>}
+      {details}
+    </details>
+  </li>;
   const change = movement(row);
   const out = change.startsWith("-");
   const units = change.replace(/^-/, "");
   const moved = row.tokenDelta ? { ...row.tokenDelta, units, lamports: units } : amount(units);
   const fee = !row.tokenDelta && row.payerFee !== "0" ? amount(row.payerFee) : null;
   return <li>
-    {KIND_WORDS[row.kind] ?? "Other change"} · {out ? "Money out" : "Money in"} <Dollars amount={moved}/>
+    {KIND_WORDS[row.kind] ?? "Other change"} · {out ? "Money out" : "Money in"} {row.tokenDelta ? receiptAmount(moved) : <Dollars amount={moved}/>}
     {row.tokenDelta && <SolChange row={row}/>}
     {fee && <> · Fee <Dollars amount={fee}/></>}
-    {row.failed && <> · Failed, nothing moved</>}
     {row.at !== null && <> · {new Date(row.at).toLocaleString()}</>}
     <details className="market-details"><summary>Details</summary>
       {row.tokenDelta
-        ? <p>Change {exactAmount(row.tokenDelta)}<SolChange row={row}/></p>
+        ? <p>Change {receiptAmount(row.tokenDelta)}</p>
         : <p>{out ? "Out" : "In"} {exactAmount(moved)}{fee && <>, fee {exactAmount(fee)}</>}</p>}
-      <p>Account {row.account}</p>
-      {row.externalSender && <p>From {row.externalSender}</p>}
-      {row.jobId && <p>Job {row.jobId}</p>}
-      <button onClick={() => onReceipt(row.signature)}>Receipt {row.signature}</button>
+      {details}
     </details></li>;
 }
 
@@ -119,19 +245,19 @@ function HistoryPage(first: Props) {
       if (!reply.ok) throw new Error(reply.error.message);
       setOlder(reply.result as Page);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not read older transactions.");
+      setError(cause instanceof Error ? cause.message : "Could not read the older ones.");
     } finally { setBusy(false); }
   }
 
-  return <section aria-label="Wallet history"><h3>Wallet history</h3>
+  return <section aria-label="Money history"><h3>Money history</h3>
     {/* rt13-a bug 4: never a history that disagrees with Home without saying so. */}
     {first.catchingUp && !older && <p role="status">Still catching up. The newest moves of money can take a few seconds to show here.</p>}
-    {gaps.map(g => <div key={g.account}><p>{g.message}</p><details className="market-details"><summary>Details</summary>Account {g.account}</details></div>)}
+    {gaps.map(g => <div key={g.account + g.message}><p>{g.message}</p><details className="market-details"><summary>Details</summary>Account {g.account}</details></div>)}
     <ul>{joinTransfers(rows).map((r) => "pair" in r
       ? <TransferEntry key={r.pair[0].account + r.pair[0].signature} pair={r.pair} amount={first.amount} onReceipt={first.onReceipt}/>
       : <HistoryEntry key={r.account + r.signature} row={r} amount={first.amount} onReceipt={first.onReceipt}/>)}</ul>
-    {next && <button disabled={busy} onClick={() => void loadOlder()}>Older transactions</button>}
-    {older && <button disabled={busy} onClick={() => { setOlder(undefined); setError(""); }}>Latest transactions</button>}
+    {next && <button disabled={busy} onClick={() => void loadOlder()}>Older</button>}
+    {older && <button disabled={busy} onClick={() => { setOlder(undefined); setError(""); }}>Latest</button>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

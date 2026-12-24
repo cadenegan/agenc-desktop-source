@@ -1,16 +1,20 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { shownWords } from "../../../../shared/strangersWords.js";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { JobView, Money } from "../../../../vendor/agenc-wallet/types.js";
 import type { ReviewAction, ReviewAttachment, ReviewQuote, ReviewRecord } from "../../../../vendor/agenc-wallet/reviews.js";
+import { receiptAmount } from "../../../../shared/market.js";
 import { exactAmount, formatSol } from "../../../../vendor/agenc-wallet/format.js";
 import { deliveryFileProblem, MAX_DELIVERY_FILE_BYTES } from "../../../../vendor/agenc-wallet/delivery-files.js";
-import { marketCall, marketDollars, scheduleMarketRead } from "../../market.js";
-import { whenWords } from "./JobTerms.js";
-import { reviewPayerWords, type ReviewPayer } from "./reviewMoney.js";
+import { MarketError, marketCall, resting, scheduleMarketRead, whenMarketShown } from "../../market.js";
+import { amountKey } from "./quoteChanges.js";
+import { onWindowShown } from "../../windowVisibility.js";
+import { whenWords, durationWords } from "./plainWords.js";
+import { reviewMoneyText, reviewPayerWords, type ReviewPayer } from "./reviewMoney.js";
 import { unsentDecision, unsentWords } from "./unsentDecision.js";
 
 const date = (ms: number) => whenWords(ms);
-/** A review's amount in cents, as every Market figure (real test 3 read "1,000,000 lamports"); SOL only when there are no dollars. */
-export const reviewAmount = (value: Money | null) => value === null ? "Unavailable" : marketDollars(value) ?? formatSol(value.lamports);
+/** USDC is never rounded. Native fees fall back to SOL without a dollar rate. */
+export const reviewAmount = (value: Money | null) => value === null ? "Unavailable" : reviewMoneyText(value) ?? formatSol(value.lamports);
 const title = { approve: "Buyer’s payment", change: "Change request", reject: "Buyer’s reason", dispute: "Seller’s evidence" };
 
 /** A buyer's job nobody has taken yet has no review to read: the wallet answers "unavailable" for it (real test 4). */
@@ -18,6 +22,8 @@ export const NO_REVIEW_YET: ReadonlySet<JobView["status"]> = new Set(["needs_app
 /** A read that came back partial is tried again this many times, quietly, before the job says so. */
 export const QUIET_REVIEW_RETRIES = 3;
 export const QUIET_REVIEW_RETRY_MS = 10_000;
+// Allow the 10, 20 and 40 second retries, plus one slow terms read. Failures never extend it.
+const PAYMENT_GRACE_MS = 120_000;
 /** Either the proxy or its policy has reported that today's reads are spent. */
 export const ReviewLimit = createContext(false);
 
@@ -57,6 +63,13 @@ export function noteQuietTry(retryKey: string): void {
 
 /** Test hook. */
 export function forgetQuietTries(): void { activeRounds.clear(); inactiveRounds.clear(); }
+
+// History can disprove a displayed price. Ignore a missing read, a new ID alone and dollar estimates.
+function paymentFacts(q: ReviewQuote): string {
+  return JSON.stringify([q.deliveryHash, q.submissionCount, q.claim, q.claimGeneration, q.reviewEndsAt,
+    q.reviewWindowSeconds, q.payer, q.treasury, q.dailyLimitCents, amountKey(q.fee), amountKey(q.maximumPriorityFee)]);
+}
+
 /**
  * The record a job shows: the terms read's costs with the history read's entries. The terms read waits for the
  * costs (REVIEW_TERMS_MS); the history read bounds them short and can come back without them. So everything that
@@ -78,17 +91,50 @@ export const reviewRecordWhole = (record: ReviewRecord | null | undefined) =>
 
 export function useReviewRecord(job: JobView, open: boolean) {
   const limited = useContext(ReviewLimit);
+  const payment = job.role === "buying" && job.status === "delivered" && job.canApprove;
   const retryKey = JSON.stringify([job.id, job.task, job.status, job.result?.hash]);
   useEffect(() => open ? retainRound(retryKey) : undefined, [open, retryKey]);
   // A new decision or deadline invalidates the displayed terms, even for an identical resubmission.
   // It does not refill the delivery's budget or interrupt a read already in flight.
-  const key = JSON.stringify([job.reviewEndsAt, job.autoApproveAt, job.canApprove, job.canAskChanges, job.canRefund, job.canDispute]);
-  const [loaded, setLoaded] = useState<{ retryKey: string; key: string; updatedAt: number; record: ReviewRecord | null; settled?: boolean } | null>(null);
+  const facts = JSON.stringify([job.role, job.kind, job.agentId, job.approvalInMarket, job.provider, job.parties, amountKey(job.price), amountKey(job.ratingCost),
+    job.result, job.acceptance, job.terms, job.deliveryUnread, job.deliveryRead?.state, job.missingFiles,
+    job.finalMissingFile, job.previewTruncated, job.fileChangeAt, job.reviewEndsAt, job.autoApproveAt,
+    job.autoRefundAt, job.marketplaceDeadline, job.canApprove, job.canAskChanges, job.canRefund, job.canDispute]);
+  // Returning to earlier facts must not restore a quote invalidated in between.
+  const key = useMemo(() => ({ facts, payment }), [retryKey, facts, payment]);
+  // A parked read must take the row that is visible when it actually starts.
+  const latest = useRef({ retryKey, key, updatedAt: job.updatedAt });
+  useLayoutEffect(() => {
+    latest.current = { retryKey, key, updatedAt: job.updatedAt };
+  }, [retryKey, key, job.updatedAt]);
+  const [loaded, setLoaded] = useState<(typeof latest.current & {
+    record: ReviewRecord | null; settled: boolean; graceUntil?: number; changed?: ReviewQuote;
+  }) | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [manualFor, setManualFor] = useState<string | null>(null);
   const [termsReading, setTermsReading] = useState<string | null>(null);
+  const parked = useRef<(() => void) | null>(null);
   const current = loaded?.retryKey === retryKey ? loaded : null;
   const stale = current !== null && (current.key !== key || current.updatedAt !== job.updatedAt);
+  const quote = current?.key === key ? current.record?.quote : null;
+  const validUntil = payment && quote?.canPay ? Math.min(quote.reviewEndsAt ?? Infinity,
+    job.autoApproveAt ?? Infinity, job.reviewEndsAt ?? Infinity, current?.graceUntil ?? Infinity) : Infinity;
+  const expired = !(validUntil > Date.now());
+  // A quiet row must lose the quote at the deadline, even between ticks of the row clock.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!open || expired || !Number.isFinite(validUntil)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      clearTimeout(timer);
+      const left = validUntil - Date.now();
+      if (left > 0) timer = setTimeout(check, Math.min(left, 2 ** 31 - 1));
+      else tick(n => n + 1);
+    };
+    check();
+    const off = onWindowShown(check);
+    return () => { clearTimeout(timer); off(); };
+  }, [open, validUntil, expired]);
   const tries = quietTriesUsed(retryKey);
   const paused = limited || tries >= QUIET_REVIEW_RETRIES;
   // Refresh a complete quote when the job changes. While a read is pending or partial,
@@ -97,8 +143,7 @@ export function useReviewRecord(job: JobView, open: boolean) {
   useEffect(() => {
     if (updatedAt.current === job.updatedAt) return;
     updatedAt.current = job.updatedAt;
-    if (open && !limited && current?.key === key && current.settled && reviewRecordWhole(current.record)) {
-      setLoaded(null);
+    if (open && !limited && current?.key === key && current.settled && !current.graceUntil && reviewRecordWhole(current.record)) {
       setAttempt(n => n + 1);
     }
   }, [open, limited, job.updatedAt, current, key]);
@@ -106,54 +151,115 @@ export function useReviewRecord(job: JobView, open: boolean) {
     if (!open || limited || !current?.settled) return;
     // History may finish after the row changed. Coalesce all such changes into one paced read.
     // A partial reply still uses the original retry schedule, even if the row keeps changing.
-    const partial = !reviewRecordWhole(current.record);
+    const partial = !!current.graceUntil || !reviewRecordWhole(current.record);
     if (partial ? paused : !stale) return;
-    return scheduleMarketRead(QUIET_REVIEW_RETRY_MS * 2 ** (partial ? tries : 0), () => {
+    const costChanged = payment && current.key !== key;
+    let started = false;
+    const resume = () => {
+      if (started || (!costChanged && resting())) return;
+      started = true;
       if (partial) noteQuietTry(retryKey);
       setAttempt(n => n + 1);
-    });
-  }, [open, limited, paused, current, stale, tries, retryKey]);
+    };
+    const delay = QUIET_REVIEW_RETRY_MS * 2 ** (partial ? tries : 0);
+    const timer = costChanged ? setTimeout(resume, delay) : undefined;
+    const cancel = timer === undefined ? scheduleMarketRead(delay, resume) : () => clearTimeout(timer);
+    // A changed row should not spend the rest of the pause on screen. Keep
+    // ordinary partial-history retries on their original backoff.
+    const off = stale && (!partial || current.key !== key) ? onWindowShown(resume) : undefined;
+    return () => { cancel(); off?.(); };
+  }, [open, limited, paused, current, stale, tries, retryKey, key, payment]);
   useEffect(() => {
     if (!open || !job.task || (job.role === "buying" && NO_REVIEW_YET.has(job.status))) return;
     let current = true;
-    const snapshot = { retryKey, key, updatedAt: job.updatedAt };
+    let snapshot = latest.current;
+    let receivedTerms = false;
+    let cancelPage: (() => void) | undefined;
     const reading = `${retryKey}#${attempt}`;
     setTermsReading(reading);
     setLoaded(prev => prev?.settled ? { ...prev, settled: false } : prev);
-    void (async () => {
+    const read = async () => {
+      snapshot = latest.current;
       let terms = await marketCall("jobs.reviewRecord", { jobId: job.id, termsOnly: true })
         .finally(() => setTermsReading(now => now === reading ? null : now));
       if (!current) return;
-      setLoaded({ ...snapshot, record: terms });
+      receivedTerms = true;
+      setLoaded({ ...snapshot, record: terms, settled: resting() });
       const entries: ReviewRecord["entries"] = [];
       let before: string | undefined;
       const seen = new Set<string>();
       let missing = false;
+      let changed: ReviewQuote | undefined;
       do {
+        if (resting()) await new Promise<void>(resolve => { cancelPage = whenMarketShown(resolve); });
+        if (!current) return;
         const page = await marketCall("jobs.reviewRecord", { jobId: job.id, ...(before && { before }) });
         if (!current) return;
         entries.unshift(...page.entries);
         missing ||= page.historyIncomplete === true;
+        if (snapshot.key.payment && terms.quote && page.termsAvailable &&
+            (!page.quote || paymentFacts(page.quote) !== paymentFacts(terms.quote))) {
+          // Keep the new round only to retire opened text. Only a fresh terms read can authorize it.
+          changed = page.quote ?? undefined;
+          terms = { ...terms, quote: null, draft: null, resubmitBy: null, termsAvailable: !changed };
+        } else if (snapshot.key.payment && terms.quote && page.termsAvailable && page.quote?.canPay === false) {
+          // The same delivery can fail a later check without a named missing file.
+          // A separate rent change can also give that check a different quote ID.
+          terms = { ...terms, quote: { ...terms.quote, canPay: false,
+            ...(page.quote.paymentBlockedReason && { paymentBlockedReason: page.quote.paymentBlockedReason }) } };
+        }
         terms = recordWithHistory(terms, page, entries, missing);
-        setLoaded({ ...snapshot, record: terms });
+        setLoaded({ ...snapshot, record: terms, settled: resting(), changed });
         before = page.continuation;
         if (!before || seen.has(before)) break;
         seen.add(before);
       } while (current);
       if (current) setLoaded(prev => prev && { ...prev, settled: true });
-    })().catch(() => {
-      if (current) setLoaded(prev => prev?.retryKey === retryKey && prev.key === key && prev.updatedAt === snapshot.updatedAt
-        ? { ...prev, settled: true } : { ...snapshot, record: null, settled: true });
-    });
-    return () => { current = false; };
+    };
+    // A covered window still needs the payment terms. Park only the history pages.
+    const start = () => {
+      if (parked.current !== start) return;
+      parked.current = null;
+      void read().catch((error: unknown) => {
+        if (!current) return;
+        const transient = error instanceof MarketError && error.retryable !== false && (error.code === "BUSY" || error.code === "NETWORK");
+        const until = Date.now() + PAYMENT_GRACE_MS;
+        setLoaded(prev => {
+          if (prev?.key === snapshot.key) {
+            // A failed history page cannot undo the terms reply, including an explicit no-quote reply.
+            if (receivedTerms || (!snapshot.key.payment && prev.updatedAt === snapshot.updatedAt)) {
+              return { ...prev, settled: true };
+            }
+            if (snapshot.key.payment && transient && prev.record?.termsAvailable && prev.record.quote?.canPay === true) {
+              return { ...prev, settled: true, graceUntil: prev.graceUntil ?? until };
+            }
+          }
+          return { ...snapshot, record: null, settled: true };
+        });
+      });
+    };
+    parked.current = start;
+    const cancel = whenMarketShown(start);
+    return () => { current = false; parked.current = null; cancel(); cancelPage?.(); };
   }, [retryKey, job.id, job.task, job.status, open, attempt]);
-  const record = stale ? (paused && current.settled ? null : undefined) : current?.record;
+  // Approval can become available while this row is already open under cover.
+  // Resume only a parked read. Never interrupt a read in flight.
+  useEffect(() => {
+    if (payment) parked.current?.();
+  }, [payment, retryKey, job.task, open, attempt]);
+  // A timestamp-only update must not hide a usable quote while its history is partial.
+  // The wallet verifies the ID under the job lock before sending.
+  const keep = current?.key === key && (reviewRecordWhole(current.record) ||
+    (current.record?.termsAvailable && (current.record.quote?.actions?.length || (payment && current.record.quote?.canPay === true))));
+  const record = stale && !keep ? (paused && current.settled ? null : undefined) : current?.record;
   return {
-    record,
+    record: expired && record ? { ...record, termsAvailable: false, quote: null, draft: null } : record,
+    changed: current?.key === key ? current.changed : undefined,
+    validUntil,
     /** A read of the costs and deadlines is under way: the panel says so on its ticker line. */
     reading: open && termsReading !== null,
-    paused,
-    showGaps: !!current?.settled && (paused || manualFor === retryKey),
+    paused: paused || expired,
+    showGaps: !!current?.settled && (expired || paused || manualFor === retryKey),
     retry: () => { setManualFor(retryKey); setAttempt(n => n + 1); },
   };
 }
@@ -164,6 +270,9 @@ export function useReviewRecord(job: JobView, open: boolean) {
  */
 export function ReviewHistory({ jobId, record, retry, showGaps = true, again = false }: { jobId: string; record: ReviewRecord; retry: () => void; showGaps?: boolean; again?: boolean }) {
   const unsent = unsentDecision(record);
+  const publication = record.publication;
+  const uploading = publication?.confirmed && "evidencePending" in publication && publication.evidencePending === true
+    ? publication.signature : undefined;
   const [saved, setSaved] = useState("");
   async function save(file: ReviewAttachment) {
     try {
@@ -174,6 +283,7 @@ export function ReviewHistory({ jobId, record, retry, showGaps = true, again = f
   return <>
     {showGaps && !record.termsAvailable && <p role="status">Current costs and deadlines are unavailable. <button className="market-link" onClick={retry}>Try again</button></p>}
     {showGaps && !record.historyAvailable && <p role="status">Some review history is unavailable. <button className="market-link" onClick={retry}>Try again</button></p>}
+    {uploading && <p role="status">The dispute was filed. The evidence upload is pending. Market will retry the upload.</p>}
     {record.publication && !record.publication.confirmed && <section role="status">
       {record.publication.intendedDelivery && <p className="market-delivery-address">Reviewed delivery {record.publication.intendedDelivery.submissionCount} · {record.publication.intendedDelivery.deliveryHash}</p>}
       {unsent !== null
@@ -182,15 +292,17 @@ export function ReviewHistory({ jobId, record, retry, showGaps = true, again = f
         : record.publication.hashes.length > 0 && <p>{record.publication.published?.length ? "Evidence is public." : "Evidence may already be public."}
           {!record.publication.signature && " The decision has not been confirmed."}</p>}
       {record.publication.hashes.map(hash => <small className="market-delivery-address" key={hash}>{record.publication?.published?.includes(hash) ? "Published" : "Publication unconfirmed"} · {hash}</small>)}
-      {record.publication.signature && <p>Transaction awaiting confirmation · {record.publication.signature}</p>}
+      {record.publication.signature && <p>Waiting for the network to confirm · {record.publication.signature}</p>}
     </section>}
     {record.entries.map(entry => <section key={entry.hash + entry.signature}>
       <h4>{title[entry.action]}</h4>
       <small>{date(entry.at)}</small>
       {entry.deliveryNotice && <p role="alert">{entry.deliveryNotice}</p>}
-      {entry.action !== "approve" && <blockquote className="market-request">{entry.note ?? "The original note could not be verified."}</blockquote>}
-      {entry.action !== "approve" && entry.note === null && <p><button className="market-link" onClick={retry}>Try again</button></p>}
-      {entry.evidenceUri && <p>{entry.evidenceVerified ? "Verified evidence." : "Evidence that could not be verified."}</p>}
+      {entry.signature !== uploading && <>
+        {entry.action !== "approve" && <blockquote className="market-request">{entry.note === null ? "The original note could not be verified." : shownWords(entry.note)}</blockquote>}
+        {entry.action !== "approve" && entry.note === null && <p><button className="market-link" onClick={retry}>Try again</button></p>}
+        {entry.evidenceUri && <p>{entry.evidenceVerified ? "Verified evidence." : "Evidence that could not be verified."}</p>}
+      </>}
       {entry.attachments.map(file => new URL(file.uri).pathname.endsWith("/" + file.hash) && new URL(file.uri).hash
         ? <button key={file.uri + file.hash} type="button" className="market-button" onClick={() => void save(file)}>Save file</button> : null)}
       {/* Fingerprints and addresses wait behind Details (real test 4). */}
@@ -201,15 +313,15 @@ export function ReviewHistory({ jobId, record, retry, showGaps = true, again = f
           {entry.deliveryNotice && entry.appliedDelivery && <p className="market-delivery-address">Affected delivery {entry.appliedDelivery.submissionCount} · {entry.appliedDelivery.deliveryHash}</p>}
           {entry.deliveryNotice && !entry.appliedDelivery && entry.paidDeliveryHash && <p className="market-delivery-address">Paid delivery · {entry.paidDeliveryHash}</p>}
           {entry.action !== "approve" && <p className="market-delivery-address">Review fingerprint · {entry.hash}</p>}
-          {entry.evidenceUri && <p className="market-delivery-address">{entry.evidenceVerified ? "Verified evidence" : "Unverified evidence address"} · {entry.evidenceUri}</p>}
+          {entry.evidenceUri && entry.signature !== uploading && <p className="market-delivery-address">{entry.evidenceVerified ? "Verified evidence" : "Unverified evidence address"} · {shownWords(entry.evidenceUri)}</p>}
           {entry.attachments.map(file => <div key={file.uri + file.hash} className="market-delivery-link">
-            <span className="market-delivery-address">{file.uri}</span>
+            <span className="market-delivery-address">{shownWords(file.uri)}</span>
             <small>{file.hash}</small>
           </div>)}
         </details>}
       <dl className="market-facts">
         <div><dt>Network fee paid</dt><dd>{reviewAmount(entry.fee)}</dd></div>
-        {(entry.action === "dispute" || entry.action === "reject") && <div><dt>{entry.action === "dispute" ? "Refundable seller deposit" : "Buyer’s record cost"}</dt><dd>{reviewAmount(entry.rent)}</dd></div>}
+        {(entry.action === "dispute" || entry.action === "reject") && <div><dt>{entry.action === "dispute" ? "Seller’s deposit, comes back" : "Buyer’s marketplace record"}</dt><dd>{reviewAmount(entry.rent)}</dd></div>}
         {entry.action === "dispute" && <div><dt>Seller’s bond</dt><dd>{reviewAmount(entry.bond)}</dd></div>}
       </dl>
       {entry.deadline !== null && <p>{entry.action === "change" ? "Revised delivery due" : entry.action === "dispute" ? "Ruling deadline" : "Dispute deadline"} · {date(entry.deadline)}</p>}
@@ -219,18 +331,40 @@ export function ReviewHistory({ jobId, record, retry, showGaps = true, again = f
   </>;
 }
 
+/** Show even a fee change too small to affect the rounded dollar figure. */
+export function ReviewUpdate({ changes, action, quote, job, payers }: {
+  changes: string; action: ReviewAction | null; quote: ReviewQuote; job: JobView; payers: readonly ReviewPayer[];
+}) {
+  const paidFrom = reviewPayerWords(quote, payers);
+  return <>
+    <p className="market-warn" role="status">{changes} Check the new terms before confirming.</p>
+    {!action && <p>{paidFrom && `${paidFrom} pays the fee. `}{quote.reviewEndsAt && `Review by ${date(quote.reviewEndsAt)}.`}</p>}
+    <details className="market-details">
+      <summary>Updated terms</summary>
+      {quote.payer && <p>Paid from <code>{quote.payer}</code></p>}
+      {quote.treasury && <p>Treasury <code>{quote.treasury}</code></p>}
+      <p>Put aside already: {exactAmount(job.price)}. Network fee: {exactAmount(quote.fee)}.</p>
+      {action === "dispute" && <p>Bond {exactAmount(quote.bond)}. Deposit {exactAmount(quote.disputeRent)}.</p>}
+      {action === "reject" && <p>Your marketplace record, once: {exactAmount(quote.rejectionRent)}.</p>}
+      {quote.reviewWindowSeconds > 0 && <p>Review period {durationWords(quote.reviewWindowSeconds)}.</p>}
+    </details>
+  </>;
+}
+
 export function ReviewTerms({ action, quote, job, payers = [] }: { action: ReviewAction; quote: ReviewQuote; job: JobView; payers?: readonly ReviewPayer[] }) {
   // The balance that pays is named on every form that takes money (rt16-b bug 1).
-  const paidFrom = action === "change" ? null : reviewPayerWords(quote, payers);
+  const paidFrom = reviewPayerWords(quote, payers);
+  // Each sum says whose it is and when: a buyer read the seller's bond of $1.00 as part of their own $0.14.
+  const other = job.kind === "request" ? "The worker's" : "The provider's";
   const rows = [
-    ["Price held", reviewAmount(job.price)],
-    ["Estimated network fee", job.price.mint ? exactAmount(quote.fee) : reviewAmount(quote.fee)],
+    [job.kind === "request" ? "Reward put aside" : "Price put aside", reviewAmount(job.price)],
+    ["Network fee, about", job.price.mint ? exactAmount(quote.fee) : reviewAmount(quote.fee)],
     ...(action === "change" ? [] : [
-      ["Seller’s bond at risk", reviewAmount(quote.bond)],
-      ["Refundable seller deposit", reviewAmount(quote.disputeRent)],
-      ...(action === "reject" ? [["Buyer’s record cost", reviewAmount(quote.rejectionRent)]] : []),
+      [action === "reject" ? `${other} bond, if it disputes` : "Your agent's bond, at risk", reviewAmount(quote.bond)],
+      [action === "reject" ? `${other} deposit, if it disputes` : "Your agent's deposit, comes back", quote.bond.mint ? exactAmount(quote.disputeRent) : reviewAmount(quote.disputeRent)],
+      ...(action === "reject" ? [["Your marketplace record, once", reviewAmount(quote.rejectionRent)]] : []),
     ]),
-    ...(action !== "change" ? [["Total needed now", action === "dispute" && quote.bond.mint ? exactAmount(quote.bond) + " + " + exactAmount(quote.disputeTotal) : reviewAmount(action === "dispute" ? quote.disputeTotal : quote.rejectionTotal)]] : []),
+    ...(action !== "change" ? [["Together now", action === "dispute" && quote.bond.mint ? receiptAmount(quote.bond) + " + " + exactAmount(quote.disputeTotal) : reviewAmount(action === "dispute" ? quote.disputeTotal : quote.rejectionTotal)]] : []),
     ...(paidFrom !== null ? [["Paid from", paidFrom]] : []),
     [action === "dispute" ? "Dispute by" : "Review by", date(quote.reviewEndsAt)],
     ...(action === "change" ? [["Estimated revised deadline", quote.estimatedResubmitBy === null ? "No fixed deadline" : date(quote.estimatedResubmitBy)]] : []),

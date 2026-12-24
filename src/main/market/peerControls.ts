@@ -5,6 +5,7 @@ import {
   loadRoomAssets,
   roomArch,
   ROOM_LIMITS,
+  type RoomNode,
 } from "./jobRoom/room.js";
 import { roomSelfTest } from "./jobRoom/probe.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -25,6 +26,19 @@ import {
 import { rehearseService, type ServiceDraft } from "./jobRoom/serviceBundle.js";
 import { validServicePin } from "../../vendor/agenc-wallet/seller-terms.js";
 import type { MarketHost } from "./marketHost.js";
+import { findOnPath } from "../../shared/commandLaunch.js";
+import { packagedCore, spawnPathEnv } from "../daemon/cli.js";
+
+/** A room this app opens itself runs its scripts on the bundled Core's Node: the app's own program runs none. */
+function roomNode(): RoomNode {
+  const env = spawnPathEnv();
+  const command = packagedCore()?.nodeCommand ?? findOnPath("node", env);
+  if (!command)
+    throw new Error(
+      "The runtime Market needs could not be found on this computer.",
+    );
+  return { command, env };
+}
 
 export const peerFolder = (userData: string, network: string) =>
   join(
@@ -91,7 +105,7 @@ export class PeerControls {
         active.result as import("../../vendor/agenc-wallet/types.js").WalletOverview
       ).agents.some((a) => a.id === agent)
     )
-      throw new Error("Choose a seller from this wallet.");
+      throw new Error("Choose one of your agents as the seller.");
     const pair = { ...invitation, seller: agent };
     await installPairedRehearsal(
       join(this.#folder(), "..", "earn", agent),
@@ -124,7 +138,7 @@ export class PeerControls {
         result.result as import("../../vendor/agenc-wallet/types.js").WalletOverview
       ).agents.some((a) => a.id === agent)
     )
-      throw new Error("Choose a seller in this wallet.");
+      throw new Error("Choose one of your agents as the seller.");
     const room = jobRoomAvailability({
       env: process.env,
       isPackaged: app.isPackaged,
@@ -140,6 +154,7 @@ export class PeerControls {
       assetsDir: room.place.assetsDir,
       roomsDir: marketJobRoomsDir(this.userData),
       ...(existsSync(vfkit) && { vfkit }),
+      node: roomNode(),
     };
   }
   async bindJob(jobId: string) {
@@ -158,9 +173,7 @@ export class PeerControls {
       room = pair.pin;
     } else {
       const local = await this.#local(job.agentId);
-      const host = await readyRoomHost(
-        local.vfkit ? { vfkit: local.vfkit } : {},
-      );
+      const host = await readyRoomHost(local);
       const arch = roomArch(host),
         assets = await loadRoomAssets(local.assetsDir, arch, builtPins()[arch]);
       if (!(await roomSelfTest(host, assets, local.roomsDir, ROOM_LIMITS)).ok)
@@ -233,9 +246,10 @@ export class PeerControls {
       assets: local.assetsDir,
       rooms: local.roomsDir,
       vfkit: local.vfkit,
+      node: local.node,
     });
     await service.ready();
-    if (!current()) throw new Error("The selected wallet or pairing changed.");
+    if (!current()) throw new Error("Market or the pairing changed.");
     const path = join(folder, "listener.json");
     let pair;
     try {
@@ -266,7 +280,7 @@ export class PeerControls {
         await rm(temp, { force: true });
       }
     }
-    if (!current()) throw new Error("The selected wallet or pairing changed.");
+    if (!current()) throw new Error("Market or the pairing changed.");
     const stop = await servePairedRoom(
       pair,
       join(folder, "receipts"),
@@ -275,7 +289,7 @@ export class PeerControls {
     );
     if (!current()) {
       await stop();
-      throw new Error("The selected wallet or pairing changed.");
+      throw new Error("Market or the pairing changed.");
     }
     this.#close = stop;
     return pair;

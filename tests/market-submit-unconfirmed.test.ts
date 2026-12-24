@@ -109,7 +109,7 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
   const settle = (ms = 60) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
   beforeEach(() => {
     vi.resetModules();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     dom = installMiniDom();
     Object.assign(dom.window, { setInterval: (callback: () => void, ms?: number) => setInterval(callback, ms),
       clearInterval: (handle: ReturnType<typeof setInterval>) => clearInterval(handle) });
@@ -177,61 +177,295 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
   const press = async (label: string) => {
     const button = buttonNamed(dom, label);
     if (!button) throw new Error(`no ${label} button`);
-    await act(async () => { button.dispatchEvent(new MiniEvent("click")); });
+    await act(async () => { button.dispatchEvent(Object.assign(new MiniEvent("click"), { isTrusted: true })); });
     await settle(100);
   };
 
-  it("keeps an expired Submit disabled across an empty queue, then answers only the fresh card", async () => {
-    let intersect!: (shown: boolean) => void;
-    vi.stubGlobal("IntersectionObserver", class {
-      constructor(notify: (entries: { isIntersecting: boolean }[]) => void) {
-        intersect = shown => notify([{ isIntersecting: shown }]);
-      }
-      observe() {}
-      disconnect() {}
-    });
+  async function mountChat() {
+    const { createRoot } = await import("react-dom/client");
+    const { ChatMarketCards, MarketChatCardsContext } = await import("../src/renderer/src/components/market/ChatMarketCard.js");
+    const { useMarketApprovals } = await import("../src/renderer/src/market.js");
+    const { chatCardRecords } = await import("../src/renderer/src/components/market/chatCardRecords.js");
+    let latest = "first";
+    function Chat() {
+      const cards = useMarketApprovals(true);
+      return createElement(MarketChatCardsContext.Provider, { value: { ...cards, openMarket() {} } },
+        createElement(ChatMarketCards, { sessionId: "chat", latestUserId: latest }));
+    }
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => root.render(createElement(Chat)));
+    return { container, root, chatCardRecords, nextTurn: () => { latest = "second"; } };
+  }
+
+  it.each(["chat", "market"])("dismisses a Submit from %s in both views, ignores stale replies and leaves Review submission", async place => {
     const { state, emit } = wallet();
-    const bridge = dom.window.agenc as { marketCall: (method: string, params: unknown) => Promise<unknown> };
-    const calls = vi.spyOn(bridge, "marketCall");
-    const shown = () => calls.mock.calls.filter(([method]) => method === "work.visibleSubmits").map(([, ids]) => ids);
-    state.pending[0]!.expiresAt = Date.now() + 2_000;
+    const old = state.pending[0]!;
+    old.job = { ...old.job, claimId: "work_taken", roomResult: true };
+    old.expiresAt = Date.now() + 1_000;
+    const bridge = dom.window.agenc as { marketCall: (method: string, params: Record<string, unknown>) => Promise<unknown> };
+    const call = bridge.marketCall;
+    let late: (() => void) | undefined;
+    let hold = false;
+    const calls = vi.spyOn(bridge, "marketCall").mockImplementation(async (method, params) => {
+      if (method === "work.list") return { ok: true, result: { held: old.job, jobs: [], next: null } };
+      if (method === "work.pending" && hold) return new Promise(resolve => {
+        late = () => resolve({ ok: true, result: [old] });
+      });
+      return call(method, params);
+    });
+    Object.assign(bridge, { marketChatCards: async () => ({ work_1: "chat" }) });
     const view = await mount();
-    const submit = () => buttonNamed(dom, "Submit room result for $0.13");
+    const { container, root, chatCardRecords } = await mountChat();
     try {
-      expect(shown()).toEqual([]);
-      await press("Review");
-      await act(async () => intersect(true));
-      expect(shown()).toEqual([["work_1"]]);
-      Object.assign(dom.document, { hidden: true });
-      await act(async () => { dom.document.dispatchEvent(new MiniEvent("visibilitychange")); });
-      expect(shown().at(-1)).toEqual([]);
-      Object.assign(dom.document, { hidden: false });
-      await act(async () => { dom.document.dispatchEvent(new MiniEvent("visibilitychange")); });
-      expect(shown().at(-1)).toEqual(["work_1"]);
-      await settle(state.pending[0]!.expiresAt - Date.now() - 1);
-      expect(submit()?.hasAttribute("disabled")).toBe(false);
-      await settle(1);
-      expect(submit()?.hasAttribute("disabled")).toBe(true);
-      expect(view.text()).toContain("This quote expired.");
-      expect(view.text()).not.toContain("Quote expires");
-      state.pending = [];
-      emit();
-      await settle(21_000);
-      expect(submit()?.hasAttribute("disabled")).toBe(true);
-      await press("Submit room result for $0.13");
+      if (place === "market") await press("Review");
+      await settle(1_200);
+      hold = true;
+      emit(old.id);
+      await settle(2_000);
+      expect(late).toBeDefined();
+      const buttons = dom.document.querySelectorAll("button").filter(b => b.textContent === "Dismiss");
+      expect(buttons).toHaveLength(2);
+      if (place === "chat") buttons.reverse();
+      calls.mockClear();
+      await act(async () => { buttons[0]!.dispatchEvent(Object.assign(new MiniEvent("click"), { isTrusted: false })); });
+      expect(calls).not.toHaveBeenCalled();
+      await act(async () => {
+        for (const button of buttons) button.dispatchEvent(Object.assign(new MiniEvent("click"), { isTrusted: true }));
+      });
+      expect(calls.mock.calls).toEqual([["work.dismiss", { id: old.id }]]);
+      expect(dom.document.querySelector(".market-wait-row")).toBeNull();
+      expect(container.querySelector("article")).toBeNull();
+      expect(container.textContent).toContain("You said no.");
+      expect(chatCardRecords("chat")).toMatchObject([{ id: old.id, outcome: "declined" }]);
+      hold = false;
+      await act(async () => late!());
+      emit(old.id);
+      await settle(2_500);
+      expect(buttonNamed(dom, "Dismiss")).toBeUndefined();
+      expect(buttonNamed(dom, "Get a new price")).toBeUndefined();
+      expect(dom.document.querySelector(".market-wait-row")).toBeNull();
+      expect(view.text()).toContain(ROOM_RESULT_READY);
+      await press("Browse open jobs");
+      expect(buttonNamed(dom, "Review submission")).toBeDefined();
       expect(state.decides).toEqual([]);
-      await act(async () => intersect(false));
-      expect(shown().at(-1)).toEqual([]);
-      state.pending = [submitQuote("work_2")];
-      emit();
-      await settle(21_000);
-      await press("Review");
-      expect(submit()?.hasAttribute("disabled")).toBe(false);
-      await press("Submit room result for $0.13");
-      expect(state.decides).toEqual(["work_2"]);
+      expect(calls.mock.calls.map(([method]) => method)).not.toContain("work.quote");
+    } finally { await act(async () => root.unmount()); await view.unmount(); }
+  });
+
+  it.each(["claim", "submit", "release"] as const)("keeps a lapsed %s in both places until one press, then needs a fresh yes", async action => {
+    const { state, emit } = wallet();
+    const old = state.pending[0]!;
+    old.action = action;
+    old.expiresAt = Date.now() + 2_000;
+    old.job = { ...old.job, claimId: "work_taken", roomResult: true };
+    const next = { ...old, id: "work_2", charge: usd(24), expiresAt: Date.now() + 300_000 };
+    const bridge = dom.window.agenc as { marketCall: (method: string, params: Record<string, unknown>) => Promise<unknown> };
+    const call = bridge.marketCall;
+    let reply!: () => void;
+    const calls = vi.spyOn(bridge, "marketCall").mockImplementation(async (method, params) => {
+      if (method !== "work.requote") return call(method, params);
+      return new Promise(resolve => { reply = () => resolve({ ok: true, result: next }); });
+    });
+    Object.assign(bridge, { marketChatCards: async () => ({ work_1: "chat", work_2: "chat" }) });
+    const view = await mount();
+    const { container, root, chatCardRecords, nextTurn } = await mountChat();
+    const verb = { claim: "Take job, put down", submit: "Submit result for", release: "Give job back for" }[action];
+    const buttons = (text: string) => dom.document.querySelectorAll("button").filter(b => b.textContent.trim() === text);
+    const prices = () => calls.mock.calls.filter(([method]) => method === "work.requote" || method === "work.quote");
+    try {
+      if (action !== "release") await press("Review");
+      const row = dom.document.querySelector(".market-wait-row");
+      const line = dom.document.querySelector(".market-wait-line")!;
+      const lineBox = line.getBoundingClientRect();
+      vi.spyOn(line, "getBoundingClientRect").mockReturnValue({ ...lineBox, height: 74 } as typeof lineBox);
+      const card = container.querySelector("article")!;
+      const box = card.getBoundingClientRect();
+      vi.spyOn(card, "getBoundingClientRect").mockReturnValue({ ...box, height: 480 } as typeof box);
+      nextTurn();
+      await settle(old.expiresAt - Date.now());
+      state.pending = [];
+      emit(old.id);
+      await settle(2_500);
+      expect(prices()).toEqual([]);
+      expect(view.text()).toContain("This price has lapsed.");
+      expect(container.textContent).toContain(old.job.title);
+      expect(card.style.minHeight).toBe("480px");
+      expect(line.style.minHeight).toBe("74px");
+      expect(container.textContent).toContain("This price has lapsed.");
+      expect(buttons(verb + " $0.13")).toHaveLength(0);
+      expect(buttons("Get a new price")).toHaveLength(2);
+      const both = buttons("Get a new price");
+      const dismiss = buttons("Dismiss");
+      await act(async () => { both[0]!.dispatchEvent(Object.assign(new MiniEvent("click"), { isTrusted: false })); });
+      expect(prices()).toEqual([]);
+      await act(async () => {
+        if (action === "claim") both.reverse();
+        for (const button of both) button.dispatchEvent(Object.assign(new MiniEvent("click"), { isTrusted: true }));
+        // A click from the other view can arrive before React paints the disabled button.
+        for (const button of dismiss) button.dispatchEvent(Object.assign(new MiniEvent("click"), { isTrusted: true }));
+      });
+      expect(prices()).toEqual([["work.requote", { id: old.id }]]);
+      expect(calls.mock.calls.map(([method]) => method)).not.toContain("work.dismiss");
+      expect(buttons("Dismiss")).toHaveLength(2);
+      expect(buttons("Dismiss").every(b => b.hasAttribute("disabled"))).toBe(true);
+      // The wallet can publish the approval before it replies to the request.
+      state.pending = [next];
+      emit(next.id);
+      await settle(2_000);
+      expect(dom.document.querySelectorAll(".market-wait-row")).toHaveLength(1);
+      await act(async () => reply());
+      expect(dom.document.querySelector(".market-wait-row")).toBe(row);
+      expect(dom.document.querySelector(".market-wait-details")?.hasAttribute("hidden")).toBe(false);
+      expect(container.textContent).not.toContain("no longer waiting");
+      expect(container.querySelectorAll("[data-chat-market-card]")).toHaveLength(1);
+      expect(chatCardRecords("chat")).toMatchObject([{ id: next.id, anchor: "first" }]);
+      const yes = verb + " $0.24";
+      expect(buttons(yes)).toHaveLength(2);
+      expect(buttons(yes).every(b => b.hasAttribute("disabled"))).toBe(true);
+      expect(view.text()).toContain("Submission rent");
+      expect(state.decides).toEqual([]);
+      await settle(1_000);
+      expect(buttons(yes).every(b => !b.hasAttribute("disabled"))).toBe(true);
+      await press(yes);
+      expect(state.decides).toEqual([next.id]);
+      expect(prices()).toHaveLength(1);
       state.answer!({ ok: false, error: { code: "NETWORK", message: PENDING } });
       await settle(100);
-      expect(view.banner()).toContain(PENDING);
+      if (action === "submit") expect(view.banner()).toContain(PENDING);
+    } finally { await act(async () => root.unmount()); await view.unmount(); }
+  });
+
+  it.each(["claim", "submit", "release"] as const)("can collapse an open %s after expiry without accepting, dismissing or repricing", async action => {
+    const { state } = wallet();
+    const quote = state.pending[0]!;
+    quote.action = action;
+    if (action === "submit") quote.job = { ...quote.job, claimId: "work_taken", roomResult: true };
+    quote.expiresAt = Date.now() + 2_000;
+    const calls = vi.spyOn(dom.window.agenc as { marketCall: (method: string) => Promise<unknown> }, "marketCall");
+    const view = await mount();
+    try {
+      await press("Review");
+      expect(buttonNamed(dom, "Hide")?.getAttribute("aria-expanded")).toBe("true");
+      await settle(2_500);
+      expect(view.text()).toContain("This price has lapsed.");
+      expect(buttonNamed(dom, "Hide")?.getAttribute("aria-expanded")).toBe("true");
+      await press("Hide");
+      const row = dom.document.querySelector(".market-wait-row")!;
+      expect(row.querySelector(".market-wait-details")).toBeNull();
+      expect(row.querySelectorAll("button").filter(b => b.textContent === "Get a new price")).toHaveLength(1);
+      expect(row.querySelectorAll("button").filter(b => b.textContent === "Dismiss")).toHaveLength(1);
+      expect(calls.mock.calls.filter(([method]) => ["work.decide", "work.dismiss", "work.requote", "work.quote"].includes(method))).toEqual([]);
+    } finally { await view.unmount(); }
+  });
+
+  it("keeps a lapsed row in order and never revives a card answered at the deadline", async () => {
+    const { state, emit } = wallet();
+    const [early, late] = [submitQuote("work_a"), submitQuote("work_b")];
+    early.job = { ...early.job, title: "First job" };
+    late.action = "release";
+    late.job = { ...late.job, title: "Second job", task: "job_b" };
+    early.expiresAt = Date.now() + 1_000;
+    late.expiresAt = Date.now() + 3_000;
+    state.pending = [early, late];
+    const view = await mount();
+    try {
+      await settle(800);
+      state.pending = [late];
+      emit(early.id);
+      await settle(1_100);
+      expect(view.text()).toContain("This price has lapsed.");
+      expect(view.text().indexOf("First job")).toBeLessThan(view.text().indexOf("Second job"));
+      await press("Review");
+      await press("Give job back for $0.13");
+      expect(state.decides).toEqual([late.id]);
+      await settle(3_000);
+      expect(dom.document.querySelectorAll(".market-wait-row")).toHaveLength(1);
+      expect(view.text()).not.toContain("Second job");
+      state.answer!({ ok: true, result: { approved: true } });
+      await settle(100);
+    } finally { await view.unmount(); }
+  });
+
+  it("keeps a finished job in place with no price button", async () => {
+    const { state, emit } = wallet();
+    state.pending[0]!.expiresAt = Date.now() + 1_000;
+    const view = await mount();
+    try {
+      await settle(1_500);
+      state.pending = [];
+      state.job = heldJob({ status: "paid", resultReady: undefined, updatedAt: Date.now() });
+      emit();
+      await settle(21_000);
+      expect(dom.document.querySelector(".market-wait-row")?.textContent).toContain("This job is finished.");
+      expect(buttonNamed(dom, "Get a new price")).toBeUndefined();
+      expect(state.decides).toEqual([]);
+    } finally { await view.unmount(); }
+  });
+
+  it("allows another press after a connection failure and stops on a closed job", async () => {
+    const { state, emit } = wallet();
+    const old = state.pending[0]!;
+    old.action = "claim";
+    old.expiresAt = Date.now() + 1_000;
+    const bridge = dom.window.agenc as { marketCall: (method: string, params: Record<string, unknown>) => Promise<unknown> };
+    const call = bridge.marketCall;
+    let attempts = 0;
+    vi.spyOn(bridge, "marketCall").mockImplementation(async (method, params) => {
+      if (method !== "work.requote") return call(method, params);
+      if (++attempts === 1) throw Error("offline");
+      return { ok: false, error: { code: "WORK_ENDED", message: "Someone else took this job." } };
+    });
+    const view = await mount();
+    try {
+      await settle(1_000);
+      state.pending = [];
+      emit(old.id);
+      await settle(2_000);
+      await press("Get a new price");
+      await settle(30_000);
+      expect(attempts).toBe(1);
+      await press("Get a new price");
+      emit();
+      await settle(2_000);
+      expect(view.text()).toContain("Someone else took this job.");
+      expect(buttonNamed(dom, "Get a new price")).toBeUndefined();
+      expect(dom.document.querySelector(".market-waiting")?.querySelector(".market-count")?.textContent).toBe("0");
+      await press("Dismiss");
+      expect(dom.document.querySelector(".market-wait-row")).toBeNull();
+      expect(attempts).toBe(2);
+      expect(state.decides).toEqual([]);
+    } finally { await view.unmount(); }
+  });
+
+  it("asks the agent to hand in an expired proposal again without quoting the owner's delivery", async () => {
+    const { state } = wallet();
+    const old = state.pending[0]!;
+    old.job = { ...old.job, proposal: true, ownDeliveryText: "Proposal" };
+    old.expiresAt = Date.now() + 1_000;
+    const view = await mount();
+    try {
+      await settle(1_000);
+      expect(view.text()).toContain("hand it in again");
+      expect(buttonNamed(dom, "Get a new price")).toBeUndefined();
+    } finally { await view.unmount(); }
+  });
+
+  it("shows one count on the tab and over the list after a card ran out", async () => {
+    const { state, emit } = wallet();
+    const old = state.pending[0]!;
+    old.job = { ...old.job, proposal: true, ownDeliveryText: "Proposal" };
+    old.expiresAt = Date.now() + 4_000;
+    const view = await mount();
+    const count = (id: string) => Number(dom.document.querySelector(`[id="${id}"]`)!.querySelector(".market-count")!.textContent || 0);
+    try {
+      expect([count("market-tab-notifications"), count("market-needs-title")]).toEqual([1, 1]);
+      // Only the agent can hand it in again: the row stays, but it asks nothing of the person.
+      await settle(5_000);
+      emit("work_1");
+      await settle(500);
+      expect([count("market-tab-notifications"), count("market-needs-title")]).toEqual([0, 0]);
     } finally { await view.unmount(); }
   });
 
@@ -248,65 +482,125 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
       ? createElement(ChatWorkCard, { key: quote.id, quote, waiting: true, onOpenMarket() {} })
       : createElement(WorkApproval, { key: quote.id, quote, name: "Codex", refresh() {}, onNotice() {} })));
     try {
+      const label = "Submit result for $0.13";
+      await draw({ ...quote, job: { ...quote.job, resultBytes: 24000 } });
+      await settle(1_000);
+      expect(buttonNamed(dom, label)?.hasAttribute("disabled")).toBe(true);
+      expect(buttonNamed(dom, "Decline")?.hasAttribute("disabled")).toBe(false);
+      expect(buttonNamed(dom, place === "chat" ? "Open job" : "Inspect full result")).toBeTruthy();
       await draw(quote);
       await settle(1_000);
-      const label = "Submit room result for $0.13";
       expect(buttonNamed(dom, label)?.hasAttribute("disabled")).toBe(false);
       vi.setSystemTime(quote.expiresAt);
       await press(label);
       expect(state.decides).toEqual([]);
-      expect(buttonNamed(dom, label)?.hasAttribute("disabled")).toBe(true);
-      expect(container.textContent).toContain("This quote expired.");
+      expect(buttonNamed(dom, label)).toBeUndefined();
+      expect(container.textContent).toContain("This price has lapsed.");
       await draw({ ...quote, id: "work_stale", expiresAt: Date.now() - 60_000 });
-      expect(buttonNamed(dom, label)?.hasAttribute("disabled")).toBe(true);
+      expect(buttonNamed(dom, label)).toBeUndefined();
       expect(container.textContent).not.toContain("Quote expires");
       await draw({ ...quote, id: "work_new", expiresAt: Date.now() + 1_500 });
       await settle(1_499);
       expect(buttonNamed(dom, label)?.hasAttribute("disabled")).toBe(false);
       await settle(1);
-      expect(buttonNamed(dom, label)?.hasAttribute("disabled")).toBe(true);
+      expect(buttonNamed(dom, label)).toBeUndefined();
       expect(state.decides).toEqual([]);
     } finally { await act(async () => root.unmount()); }
   });
 
-  it("keeps the changing queue below Hire and the same jump button above the focused request", async () => {
+  it("keeps Notifications above Hire without moving the draft or losing an open review", async () => {
     const { state, emit } = wallet();
     state.pending = [];
     const view = await mount();
-    await press("Hire");
-    await press("Post a request");
-    const field = dom.document.querySelector(".market-post")!.querySelector("textarea")!;
-    field.focus();
-    const jump = dom.document.querySelector(".market-wait-jump")!;
-    expect(jump.hasAttribute("disabled")).toBe(true);
-    for (const count of [1, 2, 0, 1]) {
-      state.pending = Array.from({ length: count }, (_, i) => submitQuote("work_" + i));
-      emit("work_0");
-      await settle(2_000);
-      expect(dom.document.activeElement).toBe(field);
+    const tab = dom.document.querySelector('[id="market-tab-notifications"]')!;
+    const inbox = dom.document.querySelector('[id="market-place-notifications"]')!;
+    const openInbox = () => act(async () => { tab.dispatchEvent(new MiniEvent("click")); });
+    try {
+      expect(dom.document.querySelector(".market-nav")!.querySelectorAll("button").map(button =>
+        button.querySelector(".market-nav-label")?.textContent)).toEqual(["Home", "Hire", "Jobs", "Notifications"]);
+      expect(tab.getAttribute("aria-controls")).toBe(inbox.getAttribute("id"));
+      expect(inbox.getAttribute("aria-labelledby")).toBe(tab.getAttribute("id"));
+      expect(tab.hasAttribute("disabled")).toBe(false);
+      await openInbox();
+      expect(inbox.hasAttribute("hidden")).toBe(false);
+      expect(inbox.textContent).toContain("all caught up");
+      await press("Hire");
+      await press("Post a request");
+      const field = dom.document.querySelector(".market-post")!.querySelector("textarea")!;
+      field.focus();
+      for (const count of [1, 2, 0, 1]) {
+        state.pending = Array.from({ length: count }, (_, i) => submitQuote("work_" + i));
+        emit("work_0");
+        await settle(2_000);
+        expect(dom.document.activeElement).toBe(field);
+        expect(dom.document.querySelector(".market-post")!.querySelector("textarea")).toBe(field);
+        expect(dom.document.querySelector('[id="market-tab-notifications"]')).toBe(tab);
+        expect(tab.querySelector(".market-count")?.textContent).toBe(count ? String(count) : "");
+        expect(inbox.hasAttribute("hidden")).toBe(true);
+        expect(inbox.querySelectorAll(".market-wait-row")).toHaveLength(count);
+        expect(dom.document.querySelectorAll(".market-nav,.market-subtitle,.market-post,.market-waiting")
+          .map(el => el.getAttribute("class"))).toEqual([
+            "market-nav", "market-subtitle", "market-post", ...(count ? ["market-needs market-waiting"] : []),
+          ]);
+      }
+      await openInbox();
+      expect(tab.getAttribute("aria-selected")).toBe("true");
+      await press("Review");
+      await press("Home");
+      expect(inbox.hasAttribute("hidden")).toBe(true);
+      await openInbox();
+      expect(inbox.querySelector(".market-wait-details")!.hasAttribute("hidden")).toBe(false);
+      expect(dom.document.querySelectorAll(".market-waiting")).toHaveLength(1);
+      await press("Hire");
       expect(dom.document.querySelector(".market-post")!.querySelector("textarea")).toBe(field);
-      expect(dom.document.querySelector(".market-wait-jump")).toBe(jump);
-      expect(jump.textContent).toContain(String(count));
-      const order = dom.document.querySelectorAll(".market-wait-jump,.market-post,.market-waiting");
-      expect(order.map(el => el.getAttribute("class"))).toEqual([
-        "market-link market-wait-jump", "market-post", ...(count ? ["market-needs market-waiting"] : []),
-      ]);
-    }
-    await act(async () => { jump.dispatchEvent(new MiniEvent("click")); });
-    expect(dom.document.activeElement).toBe(dom.document.querySelector('[id="market-needs-title"]'));
-    await press("Review");
-    await press("Home");
-    expect(dom.document.querySelector(".market-wait-details")!.hasAttribute("hidden")).toBe(false);
-    expect(dom.document.querySelectorAll(".market-waiting")).toHaveLength(1);
-    expect(state.decides).toEqual([]);
-    await view.unmount();
+      expect(state.decides).toEqual([]);
+    } finally { await view.unmount(); }
+  });
+
+  it("goes to the card that Review submission makes, but not after the person left Jobs", async () => {
+    // The DOM of this test delivers its own events only.
+    vi.stubGlobal("Event", MiniEvent);
+    const { state } = wallet();
+    state.pending = [];
+    const bridge = dom.window.agenc as { marketCall: (method: string, params: Record<string, unknown>) => Promise<unknown> };
+    const call = bridge.marketCall;
+    let made = 0;
+    let checked: () => void = () => {};
+    bridge.marketCall = async (method, params) => {
+      if (method === "work.list") return { ok: true, result: { held: submitQuote("held").job, jobs: [], next: null } };
+      if (method !== "work.quote") return call(method, params);
+      await new Promise<void>(resolve => { checked = resolve; });
+      state.pending = [submitQuote(`work_${++made}`)];
+      return { ok: true, result: state.pending[0] };
+    };
+    const view = await mount();
+    const selected = () => dom.document.querySelectorAll('[role="tab"]').filter(tab => tab.getAttribute("aria-selected") === "true").map(tab => tab.getAttribute("id"));
+    const inbox = dom.document.querySelector('[id="market-place-notifications"]')!;
+    try {
+      await press("Browse open jobs");
+      await press("Review submission");
+      expect(selected()).toContain("market-tab-jobs");
+      await act(async () => { checked(); });
+      await settle(300);
+      expect(selected()).toContain("market-tab-notifications");
+      expect(inbox.querySelectorAll(".market-wait-row")).toHaveLength(1);
+      expect(dom.document.activeElement.getAttribute("id")).toBe("market-tab-notifications");
+      // Back on Jobs, asked once more, and gone to Home while the wallet still checks.
+      await act(async () => { dom.document.querySelector('[id="market-tab-jobs"]')!.dispatchEvent(new MiniEvent("click")); });
+      await press("Review submission");
+      await press("Home");
+      await act(async () => { checked(); });
+      await settle(300);
+      expect(made).toBe(2);
+      expect(selected()).toContain("market-tab-home");
+    } finally { await view.unmount(); }
   });
 
   it("expires only the confirmed submission banner, including across trips away from Market", async () => {
     const { state } = wallet();
     let view = await mount();
     await press("Review");
-    await press("Submit room result for $0.13");
+    await press("Submit result for $0.13");
     await settle(11_000);
     expect(view.banner()).toContain(SUBMITTING);
     // The original pane's callback must also update a pane opened before the answer.
@@ -316,11 +610,11 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
     state.job = heldJob({ status: "paid", statusText: "Paid.", resultReady: undefined });
     state.answer!({ ok: true, result: { approved: true } });
     await settle(500);
-    expect(view.banner()).toContain("Room result submitted.");
+    expect(view.banner()).toContain("Result submitted.");
     await view.unmount();
     await settle(5_000);
     view = await mount();
-    expect(view.banner()).toContain("Room result submitted.");
+    expect(view.banner()).toContain("Result submitted.");
     await settle(3_000);
     expect(view.banner()).toBeNull();
     await view.unmount();
@@ -334,15 +628,15 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
     const { state, emit } = wallet();
     const view = await mount();
     await press("Review");
-    await press("Submit room result for $0.13");
+    await press("Submit result for $0.13");
     state.answer!({ ok: true, result: { approved: true } });
     await settle(500);
-    expect(view.banner()).toContain("Room result submitted.");
+    expect(view.banner()).toContain("Result submitted.");
     state.pending = [submitQuote("work_2")];
     emit();
     await settle(2_000);
     await press("Review");
-    await press("Submit room result for $0.13");
+    await press("Submit result for $0.13");
     state.answer!({ ok: false, error: { code: "NETWORK", message: PENDING } });
     await settle(11_000);
     expect(view.banner()).toContain(PENDING);
@@ -355,7 +649,7 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
     expect(view.text()).toContain("Submit finished work: Write a haiku about autumn leaves");
     expect(view.text()).toContain(ROOM_RESULT_READY);
     await press("Review");
-    await press("Submit room result for $0.13");
+    await press("Submit result for $0.13");
     expect(state.decides).toEqual(["work_1"]);
     // The wallet answers about a minute later. Meanwhile Market reads again: the card is gone, and the job's row says
     // the Submit waits for the network, where it said "Your agent is working on this job."
@@ -408,7 +702,7 @@ describe("Market after a Submit whose transaction was not confirmed", { timeout:
     const { state, emit } = wallet();
     const view = await mount();
     await press("Review");
-    await press("Submit room result for $0.13");
+    await press("Submit result for $0.13");
     state.answer!({ ok: false, error: { code: "NOT_AVAILABLE", message: PENDING } });
     await settle(11_000);
     expect(view.banner()).toContain(PENDING);
@@ -456,7 +750,7 @@ describe("a chat's Submit card whose yes did not go through", { timeout: 30_000 
     const card = await draw(true);
     // A card takes clicks once it has been on screen a moment (useCardGuard).
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 900)); });
-    await act(async () => { buttonNamed(dom, "Submit room result for $0.13")!.dispatchEvent(new MiniEvent("click")); });
+    await act(async () => { buttonNamed(dom, "Submit result for $0.13")!.dispatchEvent(new MiniEvent("click")); });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
     expect(decides).toEqual([{ id: "work_9", approve: true }]);
     expect(card.text()).toContain(NOT_LANDED);

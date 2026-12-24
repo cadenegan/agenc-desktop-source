@@ -1,35 +1,42 @@
-import { PurchaseRecovery } from "./PurchaseRecovery.js";
+import { PurchaseRecovery, PurchaseSetAside } from "./PurchaseRecovery.js";
 import { usePurchaseJournal } from "./purchaseJournal.js";
-import { ListingInquiry, type InquiryClient } from "./ListingInquiry.js";
+import { PostedLine, usePostList } from "./ReadyToPost.js";
+import { Availability, ListingInquiry, type InquiryClient } from "./ListingInquiry.js";
 import { InquiryCheckout } from "./InquiryCheckout.js";
 import type { ListingAgreement } from "../../../../vendor/agenc-wallet/listing-exchange.js";
 import { useEffect, useMemo, useState, type ComponentType } from "react";
 import type { AgentView, JobView, WalletOverview } from "../../../../vendor/agenc-wallet/types.js";
-import { matchesDisplayedHire } from "./displayedHire.js";
-import { MarketError, marketCall, marketDollars, timeAgo, useNow } from "../../market.js";
+import { matchesDisplayedHire, sameHireQuote } from "./displayedHire.js";
+import { besideTryAgain, MarketError, marketCall, marketDollars, timeAgo, useNow, whenMarketShown } from "../../market.js";
 import type { HireForm, PostRequestForm } from "./MarketHire.js";
 import { MarketTicker } from "./MarketTicker.js";
-import { ServiceSummary, ServiceDetails, ServiceMeta, categoryLabel } from "./ServiceDetails.js";
+import { ServiceSummary, ServiceDetails, ServiceMeta, categoryLabel, hireable } from "./ServiceDetails.js";
 import { ServiceIdentity } from "./ServiceIdentity.js";
 import { ServiceFilters } from "./ServiceFilters.js";
+import { MarketSelect } from "./parts.js";
 import { SERVICES_PAGE } from "./discoveryPages.js";
 import { HIRE_STALE_MS, type ServiceSearch } from "./useServices.js";
 
 export interface ServiceBrowserProps {
+  readonly shown?: boolean;
   readonly inquiryFor?: (agentId: string) => InquiryClient;
   readonly walletScope: string;
   readonly search: ServiceSearch;
   readonly agents: readonly AgentView[];
+  readonly main?: WalletOverview["main"];
   readonly chatAgentId: string | null;
+  readonly offline?: boolean;
+  readonly rpcBusy?: boolean;
   /** What posting a request from the balance costs on top of its reward; null until known. */
   readonly usdcEnabled?: boolean;
   readonly postCost: WalletOverview["postCost"];
   /** A hire or a request went through: show the job. */
   readonly onHired: (job: JobView) => void;
+  readonly onJobs?: () => void;
   readonly refresh: () => void;
 }
 
-export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatAgentId, onHired, refresh, Hire, Post, inquiryFor, supportsListingAgreement }: ServiceBrowserProps & {
+export function ServiceBrowser({ shown = true, offline, rpcBusy, usdcEnabled, walletScope, search, main, agents, chatAgentId, onHired, onJobs, refresh, Hire, Post, inquiryFor, supportsListingAgreement }: ServiceBrowserProps & {
   Hire: ComponentType<Parameters<typeof HireForm>[0] & { listingAgreement?: ListingAgreement }>;
   supportsListingAgreement?: boolean;
   Post: typeof PostRequestForm;
@@ -58,6 +65,19 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
   };
   /** The request form, open with what the person had typed so far. */
   const [posting, setPosting] = useState<string | null>(null);
+  const list = usePostList(walletScope, shown && !journal.pending, journal, refresh, saved => {
+    journal.postMoved(saved);
+    setPosting("");
+  });
+  const hasPost = journal.hasPost || list.rows.some(row => !row.posted) || !!list.pending;
+  useEffect(() => {
+    // A search can prefill the form once. After a decision only the saved
+    // fields, if any, can open it again.
+    if (journal.pending) {
+      setPosting(null);
+      setOpenListing(null);
+    } else if (hasPost && shown) return whenMarketShown(() => setPosting(""));
+  }, [hasPost, journal.pending, shown]);
   const post = (text: string): void => {
     setOpenListing(null);
     setPosting(text);
@@ -65,8 +85,8 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
   const { services, total, fee, loading, loadingMore, error, query, hold, readAt } = search;
   // An open row is not read again underneath the person: its hire form stays where it is (0.1.23).
   useEffect(() => {
-    hold(openListing !== null);
-    return () => hold(false);
+    hold(openListing);
+    return () => hold(null);
   }, [hold, openListing]);
   const now = useNow(15_000);
   const feeText = marketDollars(fee);
@@ -79,13 +99,19 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
 
   if (journal.pending) {
     const id = journal.pending;
-    return <PurchaseRecovery scope={walletScope} id={id} finish={job => {
-      journal.clear(id);
+    return <PurchaseRecovery key={id} shown={shown} scope={walletScope} id={id} keep={() => journal.keep(id)} finish={async (job, unfunded) => {
+      await journal.clear(id, unfunded);
       if (job) onHired(job);
     }} />;
   }
   return (
     <>
+      {journal.checks.map(check => <PurchaseSetAside key={check.id} check={check} shown={shown}
+        scope={walletScope} finish={async job => {
+          await journal.finishCheck(check.id);
+          if (job) onHired(job);
+        }} />)}
+      <PostedLine list={list} onJobs={onJobs} />
       <div className="market-hire-top">
         <div className="market-search">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
@@ -97,10 +123,14 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
           {loading && <MarketTicker className="market-search-ticker" text="searching" />}
         </div>
         <button type="button" className="market-button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+            <path d="M2 5h6m4 0h2M2 11h2m4 0h6" />
+            <circle cx="10" cy="5" r="2" /><circle cx="6" cy="11" r="2" />
+          </svg>
           {filterCount ? `Filters (${filterCount})` : "Filters"}
         </button>
         {posting === null && (
-          <button type="button" className="market-button" onClick={() => post("")}>Post a request</button>
+          <button type="button" className="market-button market-button-primary" onClick={() => post("")}>Post a request</button>
         )}
       </div>
       {showFilters && <ServiceFilters filters={search.filters} apply={(filters) => {
@@ -120,8 +150,12 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
           ? `Job costs start at about ${feeText} on top of the price. Review the full quote before you hire.`
           : "Review the price, fees and payment terms before hiring."}
       </p>
-      {posting !== null && (
-        <Post usdcEnabled={usdcEnabled} key="post" initial={posting} confirm={journal.confirm} refresh={refresh} onCancel={() => setPosting(null)}
+      {journal.error && <p className="market-error" role="alert">{journal.retry ? besideTryAgain(journal.error) : journal.error}
+        {journal.retry && <> <button type="button" className="market-link" onClick={journal.retry}>Try again</button></>}
+      </p>}
+      {posting !== null && journal.ready && (
+        <Post main={main} offline={offline} rpcBusy={rpcBusy} usdcEnabled={usdcEnabled} key={journal.epoch + ":" + list.formVersion} list={list} initial={posting} form={journal.form("post")} shown={shown} paused={journal.busy}
+          confirm={(_id, revision, press) => journal.confirm(press, "post", revision)} refresh={refresh} onCancel={() => setPosting(null)}
           onPosted={(job) => {
             setPosting(null);
             onHired(job);
@@ -129,7 +163,7 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
       )}
 
       {error !== null && (
-        <div className="market-warn" role="alert">{error} <button type="button" className="market-link" onClick={search.reload}>Try again</button></div>
+        <div className="market-warn" role="alert">{besideTryAgain(error)} <button type="button" className="market-link" onClick={search.reload}>Try again</button></div>
       )}
       {error !== null && services === null ? null : services === null ? (
         <ul className="market-services" aria-hidden="true">
@@ -162,11 +196,27 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
         )}
         <ul className="market-services">
           {services.map((service) => {
+            const slot = "hire:" + service.listing;
+            const confirmHire: Parameters<typeof HireForm>[0]["confirm"] = (id, revision, press) =>
+              journal.confirm(press, slot, revision, async () => {
+                const result = await marketCall("approvals.outcome", { approvalId: id }).catch(error => {
+                  // This was only a listing check. A failed read leaves Refresh available.
+                  throw new Error(error instanceof Error ? error.message : "The listing could not be checked.");
+                });
+                if (result.status !== "pending" || !result.approval || !matchesDisplayedHire(service, result.approval) ||
+                    !sameHireQuote(press.quote, result.approval)) {
+                  search.reload();
+                  throw new MarketError("PRICE_CHANGED", "The listing terms changed. Refresh the quote and review the payout.");
+                }
+              });
             const open = openListing === service.listing;
             const selected = open && agreement?.question.message.listing === service.listing ? agreement : undefined;
             const buyer = selected && agents.find(a => a.address === selected.question.message.buyer);
             const owner = own.get(service.listing) ?? null;
             const category = categoryLabel(service.category);
+            const inquiries = open && inquiryFor && agents.length > 0
+              ? <ProviderQuestions service={service} agents={agents} preferred={chatAgentId} inquiryFor={inquiryFor} selected={selectAgreement} />
+              : null;
             return (
               <li key={service.listing} className={`market-service${open ? " open" : ""}`}>
                 <div className="market-service-row">
@@ -192,32 +242,30 @@ export function ServiceBrowser({ usdcEnabled, walletScope, search, agents, chatA
                       : "The seller must set a delivery period before you can hire this service."}</span>}
                     <button type="button" className={`market-button${open ? "" : " market-button-primary"}`} aria-expanded={open}
                       onClick={() => { selectAgreement(undefined); setOpenListing(open ? null : service.listing); }}>
-                      {open ? "Close" : (service.deliverySecs === null || (service.state && service.state !== "active")) ? "View details" : "Hire"}
+                      {open ? "Close" : hireable(service) ? "Hire" : "View details"}
                     </button>
                   </div>
                 </div>
-                {open && (service.deliverySecs === null || (service.state && service.state !== "active")) && <div className="market-hire-form">
+                {open && !hireable(service) && <div className="market-hire-form">
                   {service.state && service.state !== "active" && <p className="market-muted">This listing is {service.state}.</p>}
-                  <ServiceDetails service={service} /><ServiceIdentity service={service} onProvider={viewProvider} />
+                  <ServiceDetails service={service} inquiries={inquiries} /><ServiceIdentity service={service} onProvider={viewProvider} />
                 </div>}
-                {open && inquiryFor && <ProviderQuestions service={service} agents={agents} preferred={chatAgentId} inquiryFor={inquiryFor} selected={selectAgreement} />}
-                {open && service.deliverySecs !== null && (!service.state || service.state === "active") && (selected && buyer && !supportsListingAgreement
-                  ? <InquiryCheckout agreement={selected} service={service} buyer={buyer} maxPriceCents={search.filters.maxPriceCents}
-                      confirm={journal.confirm} onHired={onHired} /> :
-                  <Hire
+                {open && journal.ready && hireable(service) && (selected && buyer && !supportsListingAgreement
+                  ? <InquiryCheckout agreement={selected} service={service} inquiries={inquiries} buyer={buyer} maxPriceCents={search.filters.maxPriceCents}
+                      key={journal.epoch} shown={shown} paused={journal.busy} form={journal.form(slot)}
+                      confirm={confirmHire} onHired={onHired} /> :
+                  <Hire main={main} offline={offline} rpcBusy={rpcBusy}
+                    key={journal.epoch}
+                    form={journal.form(slot)}
+                    shown={shown}
+                    paused={journal.busy}
+                    inquiries={inquiries}
                     listingAgreement={selected}
                     service={service}
                     maxPriceCents={search.filters.maxPriceCents}
                     onListing={viewListing}
                     onProvider={viewProvider}
-                    confirm={async id => {
-                      const result = await marketCall("approvals.outcome", { approvalId: id });
-                      if (result.status === "pending" && (!result.approval || !matchesDisplayedHire(service, result.approval))) {
-                        search.reload();
-                        throw new MarketError("PRICE_CHANGED", "The listing terms changed. Refresh the quote and review the payout.");
-                      }
-                      return journal.confirm(id);
-                    }}
+                    confirm={confirmHire}
                     payers={selected && buyer ? [buyer] : agents.filter((agent) => agent.id !== owner?.id)}
                     chatAgentId={chatAgentId}
                     refresh={refresh}
@@ -283,20 +331,24 @@ function ProviderQuestions({ service, agents, preferred, inquiryFor, selected }:
     }).catch(() => {});
     return () => { active = false; };
   }, [service.listing, identity]);
-  if (!identity || !client) return null;
-  return <>
-    {agents.length > 1 && <label>Inquiry account <select value={buyer?.id} onChange={event => { selected(undefined); setBuyer(event.target.value); }}>
-      {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>}
-    {buyer?.address === identity.provider && <fieldset>
-      <legend>Public inquiries</legend>
-      {[true, false].map(enabled => <button type="button" key={String(enabled)} onClick={async () => {
+  if (!identity || !client || !buyer) return <Availability heartbeat={service.availability?.heartbeat ?? null} />;
+  return <div className="market-inquiries">
+    {agents.length > 1 && <div className="market-field market-field-row">
+      <span>Inquiry account</span>
+      <MarketSelect ariaLabel="Inquiry account" value={buyer.id} options={agents.map(a => ({ value: a.id, label: a.name }))}
+        onChange={id => { selected(undefined); setBuyer(id); }} />
+    </div>}
+    {buyer.address === identity.provider && <div className="market-inline" role="group" aria-label="Public inquiries">
+      <span className="market-label">Public inquiries</span>
+      {[true, false].map(enabled => <button type="button" className="market-button" key={String(enabled)} onClick={async () => {
         try {
           const result = await window.agenc.marketCall("listings.preferences", { agentId: buyer.id, listing: identity.listing, inquiries: enabled });
           setSaved(result.ok ? "Preference saved for the next room check." : result.error.message);
         } catch { setSaved("The preference could not be saved."); }
       }}>{enabled ? "Accept public questions" : "Pause new questions"}</button>)}
-      {saved && <p role="status">{saved}</p>}
-    </fieldset>}
-    <ListingInquiry identity={identity} address={buyer?.address} client={client} onSelect={selected} />
-  </>;
+      {saved && <p className="market-muted" role="status">{saved}</p>}
+    </div>}
+    <ListingInquiry identity={identity} address={buyer.address} client={client} snapshot={service.availability?.heartbeat}
+      hireable={hireable(service)} onSelect={selected} />
+  </div>;
 }

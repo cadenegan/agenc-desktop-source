@@ -48,7 +48,7 @@ describe("contest views in dollars and words (rt12-a 3)", () => {
   it("names the person's own agent on an entry, its addresses behind Details", () => {
     const html = render("winner");
     expect(openText(html)).toContain("Entry from My assistant");
-    expect(openText(html)).not.toMatch(/Submitter|Payout wallet|H12arWfKn|6LSBFthH/);
+    expect(openText(html)).not.toMatch(/Submitter|Payout address|H12arWfKn|6LSBFthH/);
     expect(allText(html)).toContain(WORKER_PDA);
     expect(allText(html)).toContain(AGENT);
   });
@@ -102,20 +102,20 @@ describe("worker cards (rt12-a minor)", () => {
   it("the take-job card's open lines add up to its total", () => {
     const card = shortWorkCard(workQuote("claim"));
     const labels = card.lines.map(line => line.label);
-    expect(labels).toContain("Claim rent");
-    expect(card.lines.find(line => line.label === "Claim rent")?.amount).toBe("$0.23");
+    expect(labels).toContain("Held until the job is over");
+    expect(card.lines.find(line => line.label === "Held until the job is over")?.amount).toBe("$0.23");
     expect(labels.at(-1)).toBe("From your agent's own money");
   });
-  it("lists Claim rent once in Details", () => {
+  it("lists what is held once in Details", () => {
     const card = shortWorkCard(workQuote("claim"));
-    expect(card.details.filter(row => row.label.toLowerCase() === "claim rent")).toHaveLength(1);
+    expect(card.details.filter(row => row.label === "Held until the job is over")).toHaveLength(1);
+    expect(card.details.filter(row => /rent/i.test(row.label))).toEqual([]);
   });
-  it("the submit card shows the delivery as plain text, the link behind Details", () => {
+  it("the submit card shows the delivery and link as plain text", () => {
     const raw = "**Slogan:** `Your beacon` for great coffee.\n\nFull file: agenc://artifact/sha256/abcdef0123";
-    expect(plainPreview(raw)).toEqual({ text: "Slogan: Your beacon for great coffee.\n\nFull file:", links: ["agenc://artifact/sha256/abcdef0123"] });
+    expect(plainPreview(raw)).toEqual({ text: raw, links: [] });
     const html = renderToStaticMarkup(createElement(ChatWorkCard, { quote: workQuote("submit", raw), waiting: true, onOpenMarket: () => {} }));
-    expect(openText(html)).toContain("Slogan: Your beacon for great coffee.");
-    expect(openText(html)).not.toMatch(/\*\*|`|agenc:\/\//);
+    expect(openText(html)).toContain(raw.replace(/\s+/g, " "));
     expect(allText(html)).toContain("agenc://artifact/sha256/abcdef0123");
   });
 });
@@ -123,6 +123,14 @@ describe("worker cards (rt12-a minor)", () => {
 describe("Waiting rows and the turned-down views (rt12-a minor)", () => {
   const delivered = (id: string, request: string, createdAt: number) => ({ id, kind: "hire", role: "buying", status: "delivered", title: "Haiku Writer", agentId: "a1",
     price: usd(20), request, canApprove: true, autoApproveAt: null, statusText: "", createdAt, terms: null }) as unknown as JobView;
+  it("puts the last missing file first with the time and both choices", () => {
+    const now = Date.now();
+    const urgent = { ...delivered("urgent", "A report", now), autoApproveAt: now + 3600000, finalMissingFile: true };
+    const rows = waitingRows({ data: { approvals: [], buying: [delivered("other", "Other", now), urgent], working: [] } as never,
+      names: new Map(), now, onDecide: async () => {}, onDecideOffer: async () => {}, onLook: () => {}, open: () => {}, refresh: () => {}, onNotice: () => {} });
+    expect(rows[0]?.key).toBe("delivery:urgent");
+    expect(rows[0]?.note).toMatch(/file.*pay.*turn.*hour/i);
+  });
   it("two jobs of one service say what tells them apart", () => {
     const rows = waitingRows({ data: { approvals: [], buying: [delivered("j1", "A haiku about the sea at dawn", 1), delivered("j2", "A haiku about a river", 2)], working: [] } as never,
       names: new Map([["a1", "My assistant"]]), now: Date.now(), onDecide: async () => {}, onDecideOffer: async () => {}, onLook: () => {}, open: () => {}, refresh: () => {}, onNotice: () => {} });
@@ -142,4 +150,25 @@ describe("Waiting rows and the turned-down views (rt12-a minor)", () => {
     const facts = turnDownFacts(job, now);
     expect(facts.some(([label, value]) => /bond/i.test(label) && value === "$1.00")).toBe(true);
   });
+});
+
+it("offers a store retry only when it can help after the cutoff", () => {
+  const panel = (check: object) => renderToStaticMarkup(createElement(ContestEntries, { refresh() {}, job: {
+    id: "job", role: "buying", contestReleaseOpen: true, contestEntries: [{ id: "entry", status: "submitted",
+      worker: "worker", recipient: "recipient", submittedAt: 1800000000, text: "A note", ...check }],
+  } as unknown as JobView }));
+  const missing = panel({ missingRequiredFiles: ["welcome.txt"] });
+  expect(missing).toContain("Missing: welcome.txt");
+  expect(missing).toContain("Contact support");
+  expect(missing).not.toContain("Check files again");
+  const unavailable = panel({ fileCheckUnavailable: true });
+  expect(unavailable).toContain("Check files again");
+  expect(unavailable).not.toContain("Missing:");
+  const prior = panel({ fileCheckUnavailable: true, verifiedFiles: ["welcome.txt"] });
+  expect(prior).toContain("verified welcome.txt earlier");
+  expect(prior).toContain("Check files again");
+  for (const html of [unavailable, missing, prior]) {
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>Release this share/);
+    expect(html).not.toContain("Reject this entry");
+  }
 });

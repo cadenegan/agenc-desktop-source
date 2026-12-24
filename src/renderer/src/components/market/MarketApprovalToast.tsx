@@ -3,7 +3,7 @@
  * answer is one click and never a trip to another screen.
  */
 
-import type { ApprovalView, WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
+import type { ApprovalView, JobView, WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
 import type { MarketOfferAsk } from "../../../../shared/market.js";
 import { ApprovalCard, OfferAskCard } from "./parts.js";
 import "./waiting.css";
@@ -33,7 +33,7 @@ export function MarketApprovalToast({
   readonly workerSetup?: readonly import("../../../../shared/market.js").WorkerSetupCard[];
   readonly workAsks?: readonly WorkerQuote[];
   readonly approvals: readonly ApprovalView[];
-  readonly onDecide: (approvalId: string, approve: boolean) => Promise<void>;
+  readonly onDecide: (approvalId: string, approve: boolean) => Promise<JobView | void>;
   /** Changes to agents' services waiting for a yes, after the hires. */
   readonly offerAsks?: readonly MarketOfferAsk[];
   readonly onDecideOffer?: (askId: string, approve: boolean, quoteId?: string) => Promise<void | "under-way">;
@@ -55,7 +55,7 @@ export function MarketApprovalToast({
   }, [anyHeld, now]);
   approvals = approvals.filter((approval) => !onScreen(approval.id));
   offerAsks = offerAsks.filter((ask) => ask.underWay !== true && !onScreen(ask.id, ask));
-  workAsks = workAsks.filter((quote) => !onScreen(quote.id));
+  workAsks = workAsks.filter((quote) => quote.expiresAt > Date.now() && !onScreen(quote.id));
   workerSetup = workerSetup.filter((card) => !onScreen(workerSetupChatId(card.agentId)));
   const first = approvals[0];
   const firstAsk = first === undefined && onDecideOffer !== undefined ? offerAsks[0] : undefined;
@@ -87,7 +87,7 @@ export function MarketApprovalToast({
     <aside className="market-toast" aria-label={first !== undefined ? "A hire is waiting for your OK" : work ? "A job request is waiting for your OK" : "A service is waiting for your OK"}>
       {/* One card per hire: the next one never inherits the answer still being given to this one. */}
       {first !== undefined ? (
-        <ApprovalCard key={first.id} compact approval={first} onDecide={(approve) => onDecide(first.id, approve)} />
+        <ApprovalCard key={first.id} compact approval={first} onDecide={async (approve) => { await onDecide(first.id, approve); }} />
       ) : setup ? (
         <div className="market-wait-line market-toast-row">
           <div className="market-wait-text"><strong>Set up {setup.name} to take work</strong><span className="market-wait-meta">{setup.name} asks</span></div>
@@ -96,7 +96,7 @@ export function MarketApprovalToast({
       ) : work ? (
         <div className="market-wait-line market-toast-row">
           <div className="market-wait-text">
-            <strong>{({ claim: "Take job", submit: "Send room result", release: work.job.cleanup ? "Close expired claim" : "Give job back" })[work.action]}</strong>
+            <strong>{({ claim: "Take job", submit: "Send room result", release: work.job.cleanup ? "Close overdue job" : "Give job back" })[work.action]}</strong>
             <span className="market-wait-meta">{work.job.title}</span>
           </div>
           <button className="market-button market-button-primary" onClick={onOpenMarket}>Review all terms in Market</button>

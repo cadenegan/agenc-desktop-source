@@ -132,7 +132,7 @@ describe("a hire's and a request's figures are the card's open lines (rt14-b bug
     const ask = await chat(SECOND_POST);
     const answer = await ask("market_post", { request: "One short slogan for a bakery.", reward_usd: 0.1 });
     expect(answer.card_figures!.lines).toEqual(cardOpenLines(SECOND_POST));
-    expect(answer.message).toContain("Its card says: Moves $1.41 from your main balance. Its lines: Reward $0.10; Deposit, returned when the job ends $1.19; Rent kept by the marketplace $0.13; Of the reward, up to 5% to the marketplace less than $0.01.");
+    expect(answer.message).toContain("Its card says: Moves $1.41 from your main balance. Its lines: Reward $0.10; Comes back when the job is over $1.19; Kept for the marketplace's records $0.13; Of the reward, up to 5% to the marketplace less than $0.01.");
     expect(answer.message).toContain("Tell the user every one of these lines");
     expect(answer.message).not.toMatch(/network fee/i);
   });
@@ -175,7 +175,7 @@ const JOB: WorkerJobView = {
   feeReserve: usd(1), modelBudgetCents: 10, networkFee: usd(0.1), contest: false, depositReturns: null, releaseBy: null, releaseWindow: null, expiresAt: null,
   resultHash: null, resultBytes: null, preview: null, canSubmit: false, canRelease: false,
 };
-/** rt14-c's take: Deposit $0.50 + Claim rent $0.23 = "From your agent's own money $0.73"; the network fee only in Details. */
+/** rt14-c's take: Deposit $0.50 + what is held $0.23 = "From your agent's own money $0.73"; the network fee only in Details. */
 const TAKE: WorkerQuote = {
   id: "work_1", agentId: "agent_1", action: "claim", job: JOB, expiresAt: 1800000000000, charge: usd(73), dailyRemaining: usd(500),
   flows: [
@@ -193,13 +193,25 @@ const SUBMIT: WorkerQuote = { ...TAKE, id: "work_2", action: "submit", charge: u
 const GIVE_BACK: WorkerQuote = { ...TAKE, id: "work_3", action: "release", charge: usd(1), flows: [{ label: "Network fee", from: WORKER, to: "Network", amount: usd(1) }] };
 
 describe("a take's, a submit's and a give back's figures are the card's open lines", () => {
+  it("keeps a contest deposit at risk until settlement on the Take card and in chat", () => {
+    const quote = { ...TAKE, job: { ...JOB, contest: true, selectionDeadline: 1800000000 } };
+    const card = shortWorkCard(quote);
+    const figures = workFigures(quote)!;
+    expect(figures.lines).toEqual(asCard(card.lines));
+    expect(figures.lines).toContainEqual({ label: "Entry deposit, returned at settlement", amount: "$0.50" });
+    expect(figures.words).not.toContain("back on delivery");
+    expect(card.note).toMatch(/without a delivery.*lost.*cannot be released early/i);
+    expect(figures.words).toContain(card.note);
+    expect(card.details).toContainEqual({ label: "Winner selection ends", value: whenWords(quote.job.selectionDeadline * 1000) });
+  });
+
   it("each as shortWorkCard, with no network fee and no transfer the card keeps behind Details", () => {
     for (const quote of [TAKE, SUBMIT, GIVE_BACK]) {
       const figures = workFigures(quote)!;
       expect(figures.lines, quote.action).toEqual(asCard(shortWorkCard(quote).lines));
       expect(figures.words, quote.action).not.toMatch(/Network fee|Submission rent|Deposit to/);
     }
-    expect(workFigures(TAKE)!.words).toBe("Its card says: Reward $0.10; Your agent gets after fees $0.10; Deposit, back on delivery $0.50; Claim rent $0.23; From your agent's own money $0.73. The deposit comes back on delivery, or if the job is given back within its first hour.");
+    expect(workFigures(TAKE)!.words).toBe("Its card says: Reward $0.10; Your agent gets after fees $0.10; Deposit, back on delivery $0.50; Held until the job is over $0.23; From your agent's own money $0.73. The deposit comes back on delivery, or if the job is given back within its first hour.");
   });
 
   it("shows each quoted transfer's exact amount and accounts behind Details", () => {

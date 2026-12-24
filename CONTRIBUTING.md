@@ -30,19 +30,20 @@ This repository gets one commit per release, made from our private development r
 
 ## Set up and check
 
-You need Node 26.5.0 and npm 11.
+You need Node 26.15.1 and npm 11.
 
 ```sh
 npm ci --strict-allow-scripts
 node node_modules/electron/install.js
 npm run typecheck
-npm test
 npm run build
+npm run test:files
+npm run test:windows
 ```
 
 The `install.js` line downloads the Electron program. Run it with Node 22, because Node 26 does not unpack it.
 
-Run one test file with `npx vitest run path/to/file.test.ts`.
+The build comes before the tests because some tests read the built app in `out/`. `npm run test:windows` opens windows on your screen, one at a time. `npm run test:files` runs all other tests side by side. Run one test file with `npx vitest run path/to/file.test.ts`.
 
 ## Code style
 

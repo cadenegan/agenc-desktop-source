@@ -117,10 +117,10 @@ export function buildApplicationMenuTemplate({
     {
       label: "View",
       submenu: [
-          { label: "Zoom In", accelerator: "CommandOrControl+=", click: () => actions.resizeUi?.(1) },
-          { label: "Zoom In", visible: false, accelerator: "CommandOrControl+Plus", click: () => actions.resizeUi?.(1) },
-          { label: "Zoom Out", accelerator: "CommandOrControl+-", click: () => actions.resizeUi?.(-1) },
-          { label: "Actual Size", accelerator: "CommandOrControl+0", click: () => actions.resizeUi?.(0) },
+        { label: "Zoom In", accelerator: "CommandOrControl+=", click: () => actions.resizeUi?.(1) },
+        { label: "Zoom In", visible: false, accelerator: "CommandOrControl+Plus", click: () => actions.resizeUi?.(1) },
+        { label: "Zoom Out", accelerator: "CommandOrControl+-", click: () => actions.resizeUi?.(-1) },
+        { label: "Actual Size", accelerator: "CommandOrControl+0", click: () => actions.resizeUi?.(0) },
         // Reconnect owns Cmd/Ctrl+R; window reload must not steal it.
         { role: "reload", accelerator: "" },
         { role: "forceReload", accelerator: "" },

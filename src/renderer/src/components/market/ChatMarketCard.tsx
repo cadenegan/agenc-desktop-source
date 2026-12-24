@@ -9,21 +9,27 @@
  * with a Retry. Never a grey button and one static line.
  */
 
+import { plainName } from "../../../../shared/strangersWords.js";
+import { askedChecks } from "./askedChecks.js";
 import { jobTitle } from "../../../../shared/jobTitle.js";
+import { MarketBoundary } from "./MarketBoundary.js";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ApprovalView, JobView, WorkerQuote } from "../../../../vendor/agenc-wallet/types.js";
 import { setupCardId, type MarketOfferAsk, type WorkerSetupCard } from "../../../../shared/market.js";
 import { STILL_SAVING } from "../../../../shared/market.js";
-import { MarketError, readOfferOutcome, servicePaymentNote, useNow } from "../../market.js";
-import { CardReadyNote, RestartMarket, useCardGuard } from "./parts.js";
+import { MarketError, readOfferOutcome, selectMarketJob, servicePaymentNote, useNow } from "../../market.js";
+import { approvalButton, CardReadyNote, hireMovesNow, RestartMarket, useCardGuard } from "./parts.js";
 import { MarketTicker } from "./MarketTicker.js";
 import {
-  chatOfCard, doneWords, elapsedWords, plannedSteps, POST_LIMIT_WORDS, requiredFileSettlementNote, shortApprovalCard, shortOfferCard, SLOW_STEP_MS, type ShortCard,
+  briefReviewNote, chatOfCard, doneWords, elapsedWords, plannedSteps, POST_LIMIT_WORDS, requiredFileSettlementNote, shortApprovalCard, shortOfferCard, SLOW_STEP_MS, unpricedNote, type ShortCard,
 } from "./chatCardWords.js";
 import { approvalCardKey, liveApproval } from "./chatCardLive.js";
 import { offerUnpriced } from "./offerUnpriced.js";
 import { ChatSetupCard, ChatWorkCard } from "./ChatWorkCards.js";
-import { chatCardRecords, chatCardRecordWords, marketAnswer, marketAnswerWords, noteChatCard, noteChatCardAway, noteChatCardOutcome, noteWorkJobs } from "./chatCardRecords.js";
+import { approvalResult, chatCardRecords, chatCardRecordWords, marketAnswer, marketAnswerWords, noteChatCard, noteChatCardAway, noteChatCardOutcome, noteWorkJobs } from "./chatCardRecords.js";
+import { dismissedWork, workSlot } from "./workQuoteExpiry.js";
+import { readableText } from "../../../../shared/exactText.js";
+import { ApprovalText } from "../approvalText.js";
 import { workJobId, workLaterWords } from "./workLaterWords.js";
 import { buyerLaterWords } from "./buyerLaterWords.js";
 import { noteBuyerCardJob, noteBuyerJobs } from "./chatCardRecords.js";
@@ -44,7 +50,7 @@ export interface MarketChatCards {
   readonly agentNames?: Readonly<Record<string, string>>;
   /** The person's and agents' bought jobs (Paying for): a hire or post card says what became of its job (rt16-b bug 4). */
   readonly buying?: readonly JobView[];
-  readonly decide: (approvalId: string, approve: boolean) => Promise<void>;
+  readonly decide: (approvalId: string, approve: boolean) => Promise<JobView | void>;
   readonly decideOffer: (askId: string, approve: boolean, quoteId?: string) => Promise<void | "under-way">;
   readonly openMarket: () => void;
 }
@@ -76,6 +82,13 @@ export function focusChatCard(id: string, tries = 30): void {
 /** How each card's yes ended, kept across the chat being closed and opened again. */
 const finished = new Map<string, { readonly ok: boolean; readonly words: string }>();
 
+/** A stale chat map can outlive the host. A Jobs draft never belongs in it. */
+function chatWork(quote: WorkerQuote): boolean {
+  if (dismissedWork.has(quote.id)) return false;
+  const job = quote.job as WorkerQuote["job"] & { jobsOnly?: boolean; proposal?: boolean; ownDeliveryText?: string };
+  return quote.action !== "submit" || (!job.jobsOnly && (job.ownDeliveryText === undefined || job.proposal === true));
+}
+
 /** A card's ids, in the order the chat shows them. */
 export function chatCardIds(cards: MarketChatCards, sessionId: string): {
   readonly approvals: readonly ApprovalView[];
@@ -87,7 +100,7 @@ export function chatCardIds(cards: MarketChatCards, sessionId: string): {
     setup: (cards.workerSetup ?? []).filter((card) => chatOfCard(workerSetupChatId(card.agentId), cards.chats) === sessionId),
     approvals: cards.approvals.filter((approval) => chatOfCard(approval.id, cards.chats) === sessionId),
     offers: cards.offerAsks.filter((ask) => chatOfCard(ask.id, cards.chats, ask) === sessionId),
-    work: cards.workAsks.filter((quote) => chatOfCard(quote.id, cards.chats) === sessionId),
+    work: cards.workAsks.filter((quote) => chatWork(quote) && chatOfCard(quote.id, cards.chats) === sessionId),
   };
 }
 
@@ -104,8 +117,14 @@ export function keepChatCards(cards: MarketChatCards): void {
   // rt16-a 4: a worker card is recorded for its chat even when that chat is not on screen while it waits, with
   // the job's title and the agent's name, so its record says what it was about and whose it was.
   for (const quote of cards.workAsks) {
+    if (!chatWork(quote)) continue;
     const session = chatOfCard(quote.id, cards.chats);
     if (session === undefined) continue;
+    // Market can replace and answer a card while its chat is away. Do not keep the old id beside its record.
+    const kept = keptCards.get(session);
+    if (kept?.work && workSlot(quote) !== quote.id) {
+      keptCards.set(session, { ...kept, work: kept.work.filter(old => old.id === quote.id || workSlot(old) !== workSlot(quote)) });
+    }
     noteChatCardAway(session, { id: quote.id, title: recordTitle({ kind: "work", quote, agentName: cards.agentNames?.[quote.agentId] }),
       expiresAt: quote.expiresAt, job: workJobId(quote.agentId, quote.job.task), action: quote.action });
   }
@@ -123,6 +142,7 @@ export function keepChatCards(cards: MarketChatCards): void {
     if (approval.jobId) noteBuyerCardJob(approval.id, approval.jobId);
     const session = chatOfCard(approval.id, cards.chats);
     if (session === undefined) continue;
+    noteChatCardAway(session, { id: approval.id, title: recordTitle({ kind: "approval", approval }), expiresAt: approval.expiresAt });
     const before = keptCards.get(session) ?? { session, offers: [], approvals: [] };
     if (before.approvals.some((one) => one.id === approval.id)) continue;
     keptCards.set(session, { ...before, approvals: [...before.approvals, approval].sort((a, b) => a.createdAt - b.createdAt) });
@@ -142,7 +162,7 @@ const RECORD_REQUEST_WORDS = 12;
 
 /** The request's own words, short and without its end mark: "One short sentence about the sea". */
 export function recordRequestWords(request: string | null | undefined): string | null {
-  const text = (request ?? "").replace(/\s+/gu, " ").trim();
+  const text = plainName(request ?? "");
   if (text === "") return null;
   const words = text.split(" ");
   const cut = words.length > RECORD_REQUEST_WORDS ? `${words.slice(0, RECORD_REQUEST_WORDS).join(" ").replace(/[.,;:!?]+$/u, "")}...` : text.replace(/[.!?]+$/u, "");
@@ -186,7 +206,11 @@ export function messageKey(id: string): string {
   return id.replace(/^(?:user|message)-/, "");
 }
 
-export function ChatMarketCards({ sessionId, at, last = false, userIds, latestUserId }: {
+export function ChatMarketCards(props: ChatMarketCardsProps): ReactNode {
+  return <MarketBoundary what="A card of Market" of={useContext(MarketChatCardsContext)}><CardsOfChat {...props} /></MarketBoundary>;
+}
+
+interface ChatMarketCardsProps {
   readonly sessionId: string;
   readonly at?: string | null;
   readonly last?: boolean;
@@ -194,7 +218,9 @@ export function ChatMarketCards({ sessionId, at, last = false, userIds, latestUs
   readonly userIds?: readonly string[];
   /** The newest user message: a card seen first now belongs to its turn. */
   readonly latestUserId?: string | null;
-}): ReactNode {
+}
+
+function CardsOfChat({ sessionId, at, last = false, userIds, latestUserId }: ChatMarketCardsProps): ReactNode {
   const cards = useContext(MarketChatCardsContext);
   // A card stays where it was after its request leaves the queue, so its end ("Live", or what went wrong) is read here.
   const [kept, setKeptState] = useState<KeptCards>(() => keptCards.get(sessionId) ?? { session: sessionId, offers: [], approvals: [] });
@@ -214,7 +240,7 @@ export function ChatMarketCards({ sessionId, at, last = false, userIds, latestUs
       const offers = [...base.offers.filter((ask) => !mine.offers.some((now) => now.id === ask.id)), ...mine.offers].sort((a, b) => a.createdAt - b.createdAt);
       const approvals = [...base.approvals.filter((one) => !mine.approvals.some((now) => now.id === one.id)), ...mine.approvals].sort((a, b) => a.createdAt - b.createdAt);
       // A worker card stays too after its yes, so its end is read where it was asked (real test 4).
-      const work = [...(base.work ?? []).filter((quote) => !mine.work.some((now) => now.id === quote.id)), ...mine.work];
+      const work = [...(base.work ?? []).filter((quote) => !dismissedWork.has(quote.id) && !mine.work.some((now) => workSlot(now) === workSlot(quote))), ...mine.work];
       const setup = [...(base.setup ?? []).filter((card) => !mine.setup.some((now) => now.agentId === card.agentId)), ...mine.setup];
       return { session: sessionId, offers, approvals, work, setup };
     });
@@ -225,7 +251,7 @@ export function ChatMarketCards({ sessionId, at, last = false, userIds, latestUs
   const base = kept.session === sessionId ? kept : keptCards.get(sessionId);
   const offers = [...(base?.offers ?? []).filter((ask) => !mine.offers.some((now) => now.id === ask.id)), ...mine.offers].sort((a, b) => a.createdAt - b.createdAt);
   const approvals = [...(base?.approvals ?? []).filter((one) => !mine.approvals.some((now) => now.id === one.id)), ...mine.approvals].sort((a, b) => a.createdAt - b.createdAt);
-  const work = [...(base?.work ?? []).filter((quote) => !mine.work.some((now) => now.id === quote.id)), ...mine.work];
+  const work = [...(base?.work ?? []).filter((quote) => !dismissedWork.has(quote.id) && !mine.work.some((now) => workSlot(now) === workSlot(quote))), ...mine.work];
   const setup = [...(base?.setup ?? []).filter((card) => !mine.setup.some((now) => now.agentId === card.agentId)), ...mine.setup];
   // Where each card goes: the turn it was first seen in, kept across relaunches (`chatCardRecords.ts`).
   const latest = latestUserId === undefined ? (userIds?.at(-1) ?? null) : latestUserId;
@@ -256,7 +282,7 @@ export function ChatMarketCards({ sessionId, at, last = false, userIds, latestUs
     return shown === undefined ? last : shown === atKey;
   };
   const shownWork = work.filter(placedWork);
-  // Cards from before this run (a relaunch empties the queue): a line each with how it ended, never a button.
+  // Stored records outside the live queue can only supply history, never a button.
   const onScreen = new Set([...approvals.map((one) => one.id), ...offers.map((one) => one.id), ...setup.map((one) => workerSetupChatId(one.agentId)), ...work.map((one) => one.id)]);
   // A record kept while this chat was away and no longer waiting takes its place now, as a card seen first now would.
   for (const record of chatCardRecords(sessionId)) {
@@ -296,7 +322,7 @@ export function ChatMarketCards({ sessionId, at, last = false, userIds, latestUs
         chatId={workerSetupChatId(card.agentId)} onOpenMarket={cards.openMarket} /> };
     }),
     ...shownWork.map((quote) => ({ id: quote.id, node: (
-      <ChatWorkCard key={quote.id} quote={quote} waiting={mine.work.some((now) => now.id === quote.id)} onOpenMarket={cards.openMarket}
+      <ChatWorkCard key={quote.id} quote={quote} name={cards.agentNames?.[quote.agentId]} waiting={mine.work.some((now) => now.id === quote.id)} onOpenMarket={cards.openMarket}
         job={cards.working?.find((one) => one.id === workJobId(quote.agentId, quote.job.task))} />
     ) })),
   ];
@@ -516,7 +542,7 @@ export function ChatOfferCard({ ask, waiting, onDecide, onOpenMarket }: {
   return (
     <article className="market-approval chat-market-card" data-chat-market-card={ask.id} tabIndex={-1} aria-label={`${ask.agentName} ${OFFER_ASKS[ask.kind](ask.name)}`}>
       <p className="market-approval-ask"><strong>{ask.agentName}</strong> {OFFER_ASKS[ask.kind](ask.name)}</p>
-      <blockquote className="market-request">{ask.description}</blockquote>
+      <ApprovalText prose className="market-request" text={ask.description} />
       <ShortFigures card={card} />
       {ask.roomSetup && <p className="market-muted">{ask.roomSetup.downloadBytes > 0 ? "Downloads the job room once. " : ""}Paid hires run in a sealed job room, away from your files.{ask.roomSetup.switchOn ? " Turns on Take jobs for this computer." : ""}</p>}
       {ask.funding?.approvalText != null && phase.kind === "asking" && <p className="market-warn">{ask.funding.approvalText}</p>}
@@ -570,39 +596,47 @@ export function ChatApprovalCard({ approval, waiting, job, onDecide, onOpenMarke
   readonly waiting: boolean;
   /** The job this card asked for, once the wallet lists it (Paying for). */
   readonly job?: JobView | undefined;
-  readonly onDecide: (approve: boolean) => Promise<void>;
+  readonly onDecide: (approve: boolean) => Promise<JobView | void>;
   readonly onOpenMarket: () => void;
 }): ReactNode {
   const guard = useCardGuard();
   const ended = finished.get(approval.id);
   const [phase, setPhase] = useState<Phase>(ended ? (ended.ok ? { kind: "done", words: ended.words } : { kind: "failed", message: ended.words, code: null, reached: 0 }) : { kind: "asking" });
   const now = useNow(1000);
-  const card = shortApprovalCard(approval);
+  const card = shortApprovalCard(approval, hireMovesNow(approval));
   const paymentNote = servicePaymentNote(approval);
   const fileNote = waiting ? requiredFileSettlementNote(approval) : null;
+  const reviewNote = waiting ? briefReviewNote(approval) : null;
+  const priceNote = waiting ? unpricedNote(approval) : null;
   const service = approval.service;
-  const what = service === null ? `wants to post a ${approval.contestCosts ? "contest" : "request"}` : `wants to hire ${service.name}`;
-  const priced = (!!approval.price.mint || approval.price.usdCents !== null) && approval.fees.usdCents !== null;
+  const what = service === null ? `wants to post a ${approval.contestCosts ? "contest" : "request"}` : `wants to hire ${readableText(service.name)}`;
+  const priced = approvalButton(approval, phase.kind === "failed" ? "Retry" : "Approve");
+  const checks = askedChecks(approval.acceptance);
   const steps = [service === null ? "Posting the request" : `Hiring ${service.name}`];
   const answer = async (approve: boolean): Promise<void> => {
-    if (!guard.take()) return;
+    if ((approve && approval.expiresAt <= Date.now()) || !guard.take()) return;
     if (approve) setPhase({ kind: "working", since: Date.now() });
     try {
-      await onDecide(approve);
-      const words = approve ? (service === null ? "Posted. Anyone can take it now." : `Hired. ${service.name} has the job.`) : "You said no. Nothing was paid.";
-      finished.set(approval.id, { ok: approve, words });
-      noteChatCardOutcome(approval.id, approve ? "answered" : "declined", words);
-      setPhase(approve ? { kind: "done", words } : { kind: "failed", message: words, code: null, reached: 0 });
+      const decided = await onDecide(approve);
+      const accepted = decided ? approvalResult(decided) : approve;
+      const words = accepted
+        ? buyerLaterWords(decided || undefined) ?? "Check Market for the job status."
+        : approve ? "This purchase was declined. Nothing was paid." : "You said no. Nothing was paid.";
+      finished.set(approval.id, { ok: accepted, words });
+      noteChatCardOutcome(approval.id, accepted ? "answered" : "declined", words);
+      setPhase(accepted ? { kind: "done", words } : { kind: "failed", message: words, code: null, reached: 0 });
     } catch (failure) {
       setPhase({ kind: "failed", message: failure instanceof Error ? failure.message : "That did not work. Try again.", code: null, reached: 0 });
     } finally {
       guard.answered();
     }
   };
+  /** Market opens on the job this card is about, as from a worker's card (`openWorkJob`). */
+  const follow = () => { selectMarketJob({ jobId: approval.jobId, role: "buying" }); onOpenMarket(); };
   // What became of the job since the yes (rt16-b bug 4); null while the card's own end still says it.
   const later = waiting ? null : buyerLaterWords(job);
   const inMarket = !waiting && phase.kind === "asking" ? marketAnswer(approval.id) : undefined;
-  const inMarketWords = inMarket === undefined ? null : marketAnswerWords(inMarket, /\$[0-9][0-9,]*\.[0-9]{2}/.exec(card.total ?? "")?.[0] ?? null);
+  const inMarketWords = inMarket === undefined ? null : later ?? marketAnswerWords(inMarket, null);
   useEffect(() => {
     if (inMarket !== undefined && inMarketWords !== null) noteChatCardOutcome(approval.id, inMarket ? "answered" : "declined", inMarketWords);
   }, [approval.id, inMarket, inMarketWords]);
@@ -612,26 +646,29 @@ export function ChatApprovalCard({ approval, waiting, job, onDecide, onOpenMarke
   return (
     <article className="market-approval chat-market-card" data-chat-market-card={approval.id} tabIndex={-1} aria-label={`${approval.agentName} ${what}`}>
       <p className="market-approval-ask"><strong>{approval.agentName}</strong> {what}</p>
-      <blockquote className="market-request">{approval.request}</blockquote>
+      <ApprovalText prose className="market-request" text={approval.request} />
       <ShortFigures card={card} />
+      {priceNote && <p className="market-muted">{priceNote}</p>}
       {paymentNote && <p className="market-muted">{paymentNote}</p>}
       {fileNote && <p className="market-warn">{fileNote}</p>}
+      {reviewNote && <p className="market-warn">{reviewNote}</p>}
       {approval.contestOverBudget && <p className="market-warn">This is more than the agent may still spend today. Your yes allows it once.</p>}
       {waiting && approval.spendLimitExceeded && <p className="market-warn">{POST_LIMIT_WORDS}</p>}
-      <Details card={card}>{approval.acceptance?.length ? <ul className="market-acceptance">{approval.acceptance.map((line, i) => <li key={i}>{line}</li>)}</ul> : null}</Details>
+      <Details card={card}>{checks.length > 0 ? <ul className="market-acceptance">{checks.map((line, i) => <li key={i}>{line}</li>)}</ul> : null}</Details>
       {phase.kind === "working" && <Steps steps={steps} current={0} since={phase.since} />}
-      {phase.kind === "done" && <p className="chat-market-done" role="status">{later ?? phase.words} <button type="button" className="market-link" onClick={onOpenMarket}>Follow it in Market</button></p>}
+      {phase.kind === "done" && <p className="chat-market-done" role="status">{later ?? phase.words} <button type="button" className="market-link" onClick={follow}>Follow it in Market</button></p>}
       {phase.kind === "failed" && <p className={waiting ? "market-error" : "market-muted"} role={waiting ? "alert" : undefined}>{phase.message}</p>}
       {waiting && phase.kind !== "done" && phase.kind !== "working" && (
         <div className="market-actions">
-          <button type="button" className="market-button market-button-primary" disabled={!guard.settled || !priced || !approval.terms || approval.expiresAt <= now} onClick={() => void answer(true)}>
-            {!priced ? "Cost unavailable" : phase.kind === "failed" ? "Retry" : "Approve"}
-          </button>
+          <button type="button" className="market-button market-button-primary market-purchase-decision"
+            {...(priced ?? { children: "Cost unavailable" })}
+            disabled={!guard.settled || !priced || !approval.terms || approval.expiresAt <= now} onClick={() => void answer(true)} />
           <button type="button" className="market-button" disabled={!guard.settled} onClick={() => void answer(false)}>No thanks</button>
           <CardReadyNote guard={guard} />
         </div>
       )}
-      {!approval.terms && <p className="market-muted">This quote came from an older wallet. Decline it and ask for a new quote.</p>}
+      {waiting && approval.expiresAt <= now && <p className="market-muted">This quote expired. Decline it and ask for a new quote.</p>}
+      {!approval.terms && <p className="market-muted">This quote came from an older version of AgenC. Decline it and ask for a new quote.</p>}
     </article>
   );
 }
